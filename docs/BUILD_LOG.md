@@ -1,0 +1,105 @@
+# Orbis — Engineering Build Log
+
+A chronological engineering record of hardware tests, dead ends, root-cause fixes, and architectural choices while building **Orbis**.
+
+---
+
+## Phase 0 — Hardware Power & Display Investigation
+
+### 1. Problem Statement
+Goal: Permanently mount a spare Android smartphone above a desktop monitor to act as:
+1. A low-latency USB webcam & microphone (via Camo).
+2. A 12+ hr/day desk clock, calendar, Mac telemetry HUD, and touch-action companion.
+
+Key hardware constraints:
+- **Battery safety:** Keeping a Li-ion/Li-poly battery pinned at `100%` for 12+ hours daily accelerates voltage stress and swelling.
+- **USB data continuity:** External 5V power switches (smart plugs, relays, `uhubctl`) cut VBUS, which drops USB data enumeration—unusable while a USB webcam is active.
+- **AMOLED longevity:** Static bright UI on an OLED display causes permanent burn-in.
+
+---
+
+### 2. Testing External USB Power Switching (`uhubctl`)
+Inspected available USB hubs on an Apple Silicon Mac mini via `uhubctl`:
+- Monitor built-in KVM hub: `05e3:0610 GenesysLogic USB2.1 Hub` (advertised `ppps`, 4 ports).
+- Secondary external hub attached to monitor Port 3: `214b:7250 USB2.0 HUB` (`ganged` — no per-port switching).
+- Mac mini built-in hubs: `05ac:800f` (USB 2.0) and `05ac:8010` (USB 3.1).
+
+**Live VBUS Cutoff Experiment (Monitor Hub `05e3:0610`):**
+- Turned off all three unused monitor ports (`1, 2, 4`) via `uhubctl -l 0-1 -p 1,2,4 -a off` while leaving the keyboard/mouse hub on Port 3 untouched.
+- Confirmed `uhubctl` reported `0000 off` on Ports 1, 2, and 4.
+- **Finding:** The connected phone switched to **"Charging slowly"** (500 mA USB fallback) instead of stopping charging.
+- **Conclusion:** Although the GenesysLogic `05e3:0610` controller advertises `ppps` in its USB descriptor, the monitor PCB omits the physical VBUS MOSFET switch—`uhubctl` only disables USB data signaling while 5V remains hardwired live.
+
+---
+
+### 3. Pivoting to Rooted Kernel Power-Path Control (Moto G31)
+Identified a rooted **Motorola Moto G31** (`mt6768` / MediaTek Helio G85, Android 12, Kernel `4.19.191`, Magisk `30.7`, battery health `GOOD` with only 19 charge cycles).
+
+#### Display Hardware Verification (`/sys/class/graphics/fb0` & `dumpsys display`)
+- **Panel:** `mipi_mot_vid_visionox_rm692cx_gt9885_fhd_643`
+- **Supplier / IC:** `visionox_rm692cx` — Visionox 6.43" FHD+ (`1080×2400`, 60 Hz) **AMOLED** with Raydium `RM692Cx` driver IC.
+- **Luminance calibration (`DisplayDeviceConfig`):** `0.0` nits (off) → `5` nits (`0.8%`) → `16` nits (`3.1%`) → `40` nits (`9.1%`) → `450` nits max (`500` nits HBM, `hbm=0`).
+- **Implication:** True `#000000` pixels draw `0.0` nits (zero wear/heat). Running UI text at `15–40` nits (`3%–9%` backlight) with pixel drift, layout mirroring, and Mac sleep sync keeps panel wear negligible.
+
+#### Kernel Charging Switch Discovery
+Read-only root inspection uncovered three hardware charging interfaces:
+1. `/proc/mtk_battery_cmd/current_cmd` (default `0 0`) and `/proc/mtk_battery_cmd/en_power_path` (`1`)
+2. `/sys/devices/platform/moto_chg_tcmd/` (`force_chg_auto_enable`, `force_chg_usb_suspend`, `force_chg_ibatt`, `force_chg_iusb`)
+3. `/sys/devices/platform/charger/` (`chg1_current`, `input_current`, `force_demo_mode`, `sc_tuisoc=80`)
+
+#### Live Reversible Bypass Proof (`/proc/mtk_battery_cmd/current_cmd`)
+Ran an atomic, `trap`-protected 11-second test toggling `0 1` and restoring `0 0`:
+
+| Stage | `current_cmd` | `status` | `current_now` | `voltage_now` | ADB Link |
+| :--- | :---: | :--- | :---: | :---: | :---: |
+| Before | `0 0` | `Charging` | `+206.6 mA` | `4.154 V` | Active |
+| During (`t+4s`) | `0 1` | `Discharging` | **`0.0 mA`** | `4.126 V` | Active |
+| During (`t+7s`) | `0 1` | `Discharging` | **`+2.2 mA`** | `4.125 V` | Active |
+| After Restore (`t+4s`) | `0 0` | `Charging` | `+302.0 mA` | `4.195 V` | Active |
+
+**Result:** Confirmed **true hardware battery idle/bypass mode** (`~0 mA` battery current) while USB data stayed uninterrupted.
+
+---
+
+### 4. ACC Installation & Root-Cause Fix of `flock` Deadlock
+Installed official **VR-25 ACC `v2023.10.16` (`202310160`)** via `magisk --install-module`.
+
+**Bug Encountered:**
+Running `acc -t` hung indefinitely inside `release-lock.sh` at `flock 0`.
+
+**Root Cause Analysis:**
+- On first startup while plugged in, `dischargePolarity` in `config.txt` was unset (`""`).
+- `accd.sh` entered `set_dp()`, which spawns two nested subshells waiting for an unplug event to auto-detect discharge polarity.
+- Both nested subshells inherited file descriptor `4` pointing to `/dev/.vr25/acc/acc.lock`.
+- When `release-lock.sh` killed only the top-level PID recorded in `acc.lock`, the orphaned subshells kept holding the lock indefinitely.
+
+**Fix:**
+- Because live telemetry already proved positive current during charging (`+206 mA` to `+344 mA`), discharge polarity is definitively `-`.
+- Stopped the orphaned subshells, configured ACC with explicit `discharge_polarity=-`, and pinned the verified switch with `--`:
+  ```sh
+  acc -s discharge_polarity=- \
+         s="/proc/mtk_battery_cmd/current_cmd 0::0 0::1 --" \
+         pbim=true pc=60 rc=45 sc=5 mt=42 rt=38
+  ```
+- **Verification:** `acc -D restart` completed cleanly with zero lock hang; live battery held at **`0 mA`** (`current_cmd: 0 1`) at `79%` (> `60%` pause threshold) with USB/ADB active.
+
+---
+
+## Phase 1 & Phase 2 — Orbis v0.1 Architecture & Core Implementation
+
+### Key Design Decisions
+1. **Local USB Transport (`adb reverse tcp:8765 tcp:8765`):**
+   - Zero Wi-Fi latency/reliability issues, zero LAN exposure (`127.0.0.1` only), works offline.
+2. **Zero-Dependency Python 3 Standard Library Bridge (`mac-agent/orbis_bridge.py`):**
+   - No `pip install`, no Electron/Node bloat, no `sudo`.
+   - Implements lightweight `asyncio` HTTP static serving + native RFC 6455 WebSockets.
+   - **Zero interference guarantee:** Never opens camera, microphone, audio-capture, or screen-capture APIs—100% safe alongside Camo, Zoom, OBS, and screen recorders.
+3. **Apple Silicon & Intel macOS Telemetry Without Permission Popups:**
+   - Lock/sleep detection via `ioreg -n Root -d1 -a` (`IOConsoleLocked`) and `ioreg -r -c IOPMrootDomain -d1` (`CurrentPowerState`), avoiding deprecated Intel-only `IODisplayWrangler`.
+   - Memory parsed dynamically using `vm_stat` page size (`16384` on Apple Silicon, `4096` on Intel) + `sysctl -n hw.memsize`.
+   - Network RX/TX rates from `netstat -ibn` `<Link#` counters on `en*` interfaces.
+   - Active app from `lsappinfo`; Now Playing from optional `nowplaying-cli` or passive check of already-running Spotify/Music (never launches closed apps).
+   - Phone battery telemetry via non-root `adb shell dumpsys battery` so **unrooted phones (e.g., Android 9 Honor 7X)** get full core features too.
+4. **Decoupled UI Layer (`ui/`):**
+   - v0.1 ships a minimal pure-black `#000000` starter theme with clock, normal month calendar, Mac CPU/RAM/Net HUD, Now Playing, allowlisted touch buttons, and the `burnin.js` protection engine (60s pixel drift, 30m layout mirror, tap-to-blackout).
+   - Separating `mac-agent/` from `ui/` allows complete visual redesigns in Phase 3 without touching backend or transport logic.

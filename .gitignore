@@ -1,0 +1,18 @@
+# Runtime & local state
+.orbis.pid
+*.log
+.env
+config.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# macOS / Editors
+.DS_Store
+.vscode/
+.idea/
+
+# Private media or local captures (keep only sanitized public assets in assets/)
+assets/private/
