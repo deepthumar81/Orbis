@@ -16,3 +16,8 @@ __pycache__/
 
 # Private media or local captures (keep only sanitized public assets in assets/)
 assets/private/
+
+# Android build outputs & local signing keys
+android-app/build/
+android-app/dist/
+android-app/.keystore/

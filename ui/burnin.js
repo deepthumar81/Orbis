@@ -41,11 +41,17 @@
     }
 
     if (overlay && blackoutBtn) {
+      let savedBrightness = 0.06;
       blackoutBtn.addEventListener("click", () => {
+        if (window.OrbisNative?.getBrightness) {
+          savedBrightness = window.OrbisNative.getBrightness() || 0.06;
+        }
+        window.OrbisNative?.setBrightness?.(0.01);
         overlay.classList.remove("hidden");
       });
       overlay.addEventListener("click", () => {
         overlay.classList.add("hidden");
+        window.OrbisNative?.setBrightness?.(savedBrightness);
       });
     }
   }

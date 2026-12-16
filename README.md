@@ -74,9 +74,16 @@ Tested live on a rooted **Motorola Moto G31** (`mt6768` / Helio G85, Android 12,
 - `adb` (`brew install --cask android-platform-tools`)
 - Android device connected over USB with **USB Debugging** enabled
 
+### Build & Install the Native Android App (`Orbis.apk`, ~17 KB)
+Requires JDK 17 and Android SDK command-line tools (`platforms;android-34` + `build-tools;34.0.0`, no Android Studio or Gradle needed):
+```bash
+./android-app/build-apk.sh --install
+```
+Works on **Android 8.0+ (API 26–34)** — both rooted and non-rooted phones — with true immersive fullscreen, landscape lock, keep-screen-on, and hardware AMOLED brightness control (`0.06` default, `0.01` in Dim/Call mode), requesting **only `INTERNET`** (cleartext restricted strictly to `127.0.0.1` / `localhost`).
+
 ### Run Orbis
 ```bash
-# Start in foreground and open Orbis automatically on the connected Android phone
+# Start in foreground and launch Orbis automatically on the connected Android phone
 ./scripts/start.sh --open
 
 # Or run in the background as a lightweight daemon
@@ -113,6 +120,11 @@ Orbis/
 ├── mac-agent/
 │   ├── config.default.json     # Tunable intervals, port, sleep sync settings
 │   └── orbis_bridge.py         # Zero-dependency asyncio HTTP + WebSocket bridge
+├── android-app/                # Zero-Gradle ~17 KB native Android app (API 26-34)
+│   ├── AndroidManifest.xml     # INTERNET-only, sensorLandscape, loopback-only cleartext
+│   ├── build-apk.sh            # Reproducible aapt2 + javac + d8 + zipalign + apksigner build
+│   ├── res/                    # Pure-black theme, vector icon, network security config
+│   └── src/dev/orbis/companion/MainActivity.java
 ├── ui/                         # Decoupled v0.1 starter AMOLED theme (easy to swap!)
 │   ├── index.html
 │   ├── style.css

@@ -189,13 +189,21 @@
       btn.addEventListener("click", () => sendAction(btn.dataset.action, btn));
     });
 
-    document.getElementById("btn-fullscreen").addEventListener("click", () => {
-      if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen?.().catch(() => {});
-      } else {
-        document.exitFullscreen?.().catch(() => {});
+    const fsBtn = document.getElementById("btn-fullscreen");
+    if (window.OrbisNative?.isNativeApp?.()) {
+      fsBtn.style.display = "none";
+      if (fsBtn.previousElementSibling?.classList.contains("sep")) {
+        fsBtn.previousElementSibling.style.display = "none";
       }
-    });
+    } else {
+      fsBtn.addEventListener("click", () => {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.().catch(() => {});
+        } else {
+          document.exitFullscreen?.().catch(() => {});
+        }
+      });
+    }
   }
 
   document.addEventListener("DOMContentLoaded", () => {

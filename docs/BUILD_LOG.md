@@ -103,3 +103,20 @@ Running `acc -t` hung indefinitely inside `release-lock.sh` at `flock 0`.
 4. **Decoupled UI Layer (`ui/`):**
    - v0.1 ships a minimal pure-black `#000000` starter theme with clock, normal month calendar, Mac CPU/RAM/Net HUD, Now Playing, allowlisted touch buttons, and the `burnin.js` protection engine (60s pixel drift, 30m layout mirror, tap-to-blackout).
    - Separating `mac-agent/` from `ui/` allows complete visual redesigns in Phase 3 without touching backend or transport logic.
+
+---
+
+## Phase 2.5 — Zero-Gradle 17 KB Native Android App (`android-app/`)
+
+### Bugs Found & Fixed During Live Device Testing
+1. **macOS Bash 3.2 empty-array bug in `scripts/start.sh`:** Under `set -u`, expanding `"${EXTRA_ARGS[@]}"` when no optional flags were passed threw `EXTRA_ARGS[@]: unbound variable` on stock macOS Bash 3.2. Fixed using `${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}`.
+2. **Default Android browser interception:** Opening `http://127.0.0.1:8765` via generic `ACTION_VIEW` routed into third-party browsers (such as Opera) whose proxy/HTTPS-upgrade behavior breaks loopback URLs and displays browser chrome.
+3. **`dumpsys battery` regex multiline bug:** Added `re.MULTILINE` in `MacTelemetry.read_phone_battery()` so `level:`, `temperature:`, and `status:` parse cleanly alongside `batteryCurrent` (`3.8 mA` / `BYPASS`) without root.
+
+### Native App Implementation (`dev.orbis.companion`)
+- Built directly with official Android SDK CLI tools (`aapt2` → `javac --release 8` → `d8` → `zipalign` → `apksigner`) via `android-app/build-apk.sh` — **zero Gradle daemon, zero Maven downloads, 17 KB signed APK**, targeting **API 26–34** (Android 8.0 through 14, covering both rooted Moto G31 and unrooted Android 9 devices).
+- **Hardware controls verified live on Moto G31:**
+  - `mCurrentFocus`: `dev.orbis.companion/dev.orbis.companion.MainActivity`
+  - `mAppliedScreenBrightnessOverride=true`, `Display Brightness=0.06` (~25 nits on Visionox `RM692Cx` AMOLED; drops to `0.01` ~5 nits in Dim/Call mode via `OrbisNative.setBrightness()`).
+  - Live USB WebSocket connection confirmed (`WebSocket client connected (total=1)`).
+  - Security: requests only `android.permission.INTERNET` with `network_security_config.xml` permitting cleartext strictly for `127.0.0.1` and `localhost`.

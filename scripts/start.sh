@@ -39,13 +39,18 @@ fi
 
 open_phone_ui() {
   if command -v adb >/dev/null 2>&1 && adb devices | grep -q $'\tdevice$'; then
-    adb shell am start -a android.intent.action.VIEW -d "http://127.0.0.1:${PORT}" >/dev/null 2>&1 || true
-    echo "Opened http://127.0.0.1:${PORT} on connected Android device."
+    if adb shell pm path dev.orbis.companion >/dev/null 2>&1; then
+      adb shell am start -n dev.orbis.companion/.MainActivity >/dev/null 2>&1 || true
+      echo "Launched native Orbis app (dev.orbis.companion) on connected Android device."
+    else
+      adb shell am start -a android.intent.action.VIEW -d "http://127.0.0.1:${PORT}" >/dev/null 2>&1 || true
+      echo "Opened http://127.0.0.1:${PORT} in Android browser (install android-app/dist/Orbis.apk for native fullscreen)."
+    fi
   fi
 }
 
 if $DAEMON; then
-  nohup python3 "$ROOT_DIR/mac-agent/orbis_bridge.py" --port "$PORT" "${EXTRA_ARGS[@]}" >"$LOG_FILE" 2>&1 &
+  nohup python3 "$ROOT_DIR/mac-agent/orbis_bridge.py" --port "$PORT" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} >"$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
   sleep 1
   if kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
@@ -60,5 +65,5 @@ else
   if $OPEN_ON_PHONE; then
     (sleep 1.5 && open_phone_ui) &
   fi
-  exec python3 "$ROOT_DIR/mac-agent/orbis_bridge.py" --port "$PORT" "${EXTRA_ARGS[@]}"
+  exec python3 "$ROOT_DIR/mac-agent/orbis_bridge.py" --port "$PORT" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi
