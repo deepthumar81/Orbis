@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#000000" />
   <meta name="mobile-web-app-capable" content="yes" />
   <title>Orbis</title>
@@ -11,79 +11,85 @@
 <body>
   <div id="burnin-stage" class="stage">
     <main id="layout-grid" class="grid">
-      <!-- Primary Column: Clock, Mac Telemetry, Now Playing -->
+      <!-- Primary Column: Giant Clock + Studio Mac Telemetry -->
       <section class="col col-primary">
-        <div class="clock-block">
+        <header class="clock-block">
           <div class="clock-row">
             <span id="clock-hm" class="clock-hm">--:--</span>
-            <span id="clock-ampm" class="clock-ampm"></span>
+            <span id="clock-ampm" class="clock-ampm">--</span>
           </div>
-          <div id="clock-date" class="clock-date">---</div>
-        </div>
+          <div id="clock-date" class="clock-date">--- · --- -- · ----</div>
+        </header>
 
-        <div class="stats-strip" aria-label="Mac System Telemetry">
-          <div class="stat">
-            <span class="stat-label">CPU</span>
-            <span id="stat-cpu" class="stat-val">--%</span>
+        <section class="telemetry-panel" aria-label="Mac System Telemetry">
+          <div class="metric-row">
+            <div class="metric-head">
+              <span class="metric-label">CPU</span>
+              <span id="stat-cpu" class="metric-val">--%</span>
+            </div>
+            <div class="bar-track"><div id="bar-cpu" class="bar-fill bar-cpu"></div></div>
           </div>
-          <div class="stat">
-            <span class="stat-label">RAM</span>
-            <span id="stat-ram" class="stat-val">-- GB</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">NET</span>
-            <span id="stat-net" class="stat-val">↓0 ↑0</span>
-          </div>
-          <div class="stat stat-app">
-            <span class="stat-label">APP</span>
-            <span id="stat-app" class="stat-val">--</span>
-          </div>
-        </div>
 
-        <div class="media-strip">
-          <span id="media-dot" class="media-dot" aria-hidden="true"></span>
-          <span id="media-text" class="media-text">No active media</span>
-        </div>
+          <div class="metric-row">
+            <div class="metric-head">
+              <span class="metric-label">RAM</span>
+              <span id="stat-ram" class="metric-val">-- / -- GB</span>
+            </div>
+            <div class="bar-track"><div id="bar-ram" class="bar-fill bar-ram"></div></div>
+          </div>
+
+          <div class="metric-split">
+            <div class="mini-metric">
+              <span class="metric-label">NET</span>
+              <span id="stat-net" class="metric-val-sm">↓0K ↑0K</span>
+            </div>
+            <div class="mini-metric">
+              <span class="metric-label">APP</span>
+              <span id="stat-app" class="metric-val-sm">--</span>
+            </div>
+          </div>
+
+          <div class="media-line">
+            <span id="media-dot" class="status-dot" aria-hidden="true"></span>
+            <span id="media-text" class="media-text">MEDIA STANDBY</span>
+          </div>
+        </section>
       </section>
 
-      <!-- Secondary Column: Normal Month Calendar + Touch Controls -->
+      <!-- Secondary Column: Large Glanceable Month Calendar -->
       <section class="col col-secondary">
         <div class="cal-header">
-          <button id="cal-prev" class="icon-btn" type="button" aria-label="Previous month">‹</button>
-          <button id="cal-title" class="cal-title" type="button" title="Jump to today">---</button>
-          <button id="cal-next" class="icon-btn" type="button" aria-label="Next month">›</button>
+          <span id="cal-title" class="cal-title">--- ----</span>
         </div>
-
         <div class="cal-weekdays" aria-hidden="true">
           <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span>
         </div>
         <div id="cal-days" class="cal-days" role="grid" aria-label="Month Calendar"></div>
 
-        <div class="controls" aria-label="Mac Touch Controls">
-          <button class="ctrl-btn" data-action="media_prev" type="button" title="Previous">⏮</button>
-          <button class="ctrl-btn" data-action="media_play_pause" type="button" title="Play / Pause">⏯</button>
-          <button class="ctrl-btn" data-action="media_next" type="button" title="Next">⏭</button>
-          <button class="ctrl-btn" data-action="volume_down" type="button" title="Volume Down">Vol−</button>
-          <button class="ctrl-btn" data-action="volume_mute" type="button" title="Mute">Mute</button>
-          <button class="ctrl-btn" data-action="volume_up" type="button" title="Volume Up">Vol+</button>
-          <button class="ctrl-btn ctrl-warn" data-action="sleep_display" type="button" title="Sleep Mac Display">Sleep</button>
-          <button id="btn-blackout" class="ctrl-btn" type="button" title="Blackout OLED for calls">Dim</button>
+        <!-- Optional close-up touch deck (only shown with ?mode=deck, e.g., Honor 7X) -->
+        <div id="deck-controls" class="deck-controls hidden" aria-label="Touch Controls">
+          <button class="ctrl-btn" data-action="media_prev" type="button">PREV</button>
+          <button class="ctrl-btn" data-action="media_play_pause" type="button">PLAY</button>
+          <button class="ctrl-btn" data-action="media_next" type="button">NEXT</button>
+          <button class="ctrl-btn" data-action="volume_mute" type="button">MUTE</button>
         </div>
       </section>
     </main>
 
+    <!-- Bottom Studio Instrument Footer -->
     <footer class="status-bar">
-      <span id="phone-status">BAT --%</span>
-      <span class="sep">·</span>
-      <span id="ws-status">USB CONNECTING</span>
-      <span class="sep">·</span>
-      <button id="btn-fullscreen" class="tiny-link" type="button">FULLSCREEN</button>
+      <div class="status-left">
+        <span id="bat-dot" class="status-dot dot-ok" aria-hidden="true"></span>
+        <span id="phone-status">BAT --%</span>
+      </div>
+      <div class="status-right">
+        <span id="lux-status">AUTO BRT</span>
+        <span class="sep">|</span>
+        <span id="camo-status">CAMO STANDBY</span>
+        <span class="sep">|</span>
+        <span id="ws-status">USB CONNECTING</span>
+      </div>
     </footer>
-  </div>
-
-  <!-- Pure black AMOLED blackout overlay (for camera calls / zero glare) -->
-  <div id="blackout-overlay" class="blackout hidden" role="button" tabindex="0" aria-label="Tap to wake display">
-    <span class="blackout-hint">TAP TO WAKE</span>
   </div>
 
   <script src="/burnin.js"></script>

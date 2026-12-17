@@ -1,17 +1,17 @@
-/* Orbis Client Runtime — Clock, Normal Month Calendar, Live USB WebSocket & Touch Controls */
+/* Orbis Client Runtime (v0.2) — Studio Telemetry HUD, Auto-Sleep Disconnect Guard & Ambient Sensor Readout */
 
 (function () {
   const MONTHS = [
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December"
   ];
-  const DAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const DAYS_SHORT = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+  const OFFLINE_SLEEP_MS = 20000;
 
-  let calYear = new Date().getFullYear();
-  let calMonth = new Date().getMonth();
   let lastRenderedDayKey = "";
   let ws = null;
   let reconnectTimer = null;
+  let offlineSleepTimer = null;
 
   function pad2(n) {
     return String(n).padStart(2, "0");
@@ -33,14 +33,12 @@
     document.getElementById("clock-hm").textContent = `${pad2(h12)}:${pad2(now.getMinutes())}`;
     document.getElementById("clock-ampm").textContent = ampm;
     document.getElementById("clock-date").textContent =
-      `${DAYS_SHORT[now.getDay()]}, ${MONTHS[now.getMonth()].slice(0, 3)} ${now.getDate()}, ${now.getFullYear()}`;
+      `${DAYS_SHORT[now.getDay()]} · ${MONTHS[now.getMonth()].slice(0, 3).toUpperCase()} ${pad2(now.getDate())} · ${now.getFullYear()}`;
 
     const dayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
     if (dayKey !== lastRenderedDayKey) {
-      calYear = now.getFullYear();
-      calMonth = now.getMonth();
       lastRenderedDayKey = dayKey;
-      renderCalendar(calYear, calMonth);
+      renderCalendar(now.getFullYear(), now.getMonth());
     }
   }
 
@@ -76,6 +74,21 @@
     }
   }
 
+  function updateNativeSensorStatus() {
+    const luxEl = document.getElementById("lux-status");
+    if (!luxEl || !window.OrbisNative) return;
+    try {
+      const lux = window.OrbisNative.getAmbientLux?.();
+      const brt = window.OrbisNative.getBrightness?.();
+      const brtPct = brt != null ? Math.round(brt * 100) : "--";
+      if (lux != null && lux >= 0) {
+        luxEl.textContent = `LUX ${Math.round(lux)} · BRT ${brtPct}%`;
+      } else {
+        luxEl.textContent = `BRT ${brtPct}%`;
+      }
+    } catch (_) {}
+  }
+
   function applyTelemetry(data) {
     if (!data || data.type !== "telemetry") return;
 
@@ -85,10 +98,19 @@
     const media = data.media || {};
     const phone = data.phone || {};
 
-    document.getElementById("stat-cpu").textContent =
-      mac.cpu_pct != null ? `${mac.cpu_pct}%` : "--%";
+    const cpuPct = mac.cpu_pct != null ? Number(mac.cpu_pct) : 0;
+    document.getElementById("stat-cpu").textContent = `${cpuPct.toFixed(1)}%`;
+    const cpuBar = document.getElementById("bar-cpu");
+    cpuBar.style.width = `${Math.min(100, Math.max(0, cpuPct))}%`;
+    cpuBar.classList.toggle("high", cpuPct >= 80);
+
+    const ramPct = ram.pct != null ? Number(ram.pct) : 0;
     document.getElementById("stat-ram").textContent =
-      ram.used_gb != null ? `${ram.used_gb}/${ram.total_gb}G` : "-- GB";
+      ram.used_gb != null ? `${ram.used_gb}/${ram.total_gb} GB (${Math.round(ramPct)}%)` : "-- / -- GB";
+    const ramBar = document.getElementById("bar-ram");
+    ramBar.style.width = `${Math.min(100, Math.max(0, ramPct))}%`;
+    ramBar.classList.toggle("high", ramPct >= 85);
+
     document.getElementById("stat-net").textContent =
       `↓${formatRate(net.down_kbps || 0)} ↑${formatRate(net.up_kbps || 0)}`;
     document.getElementById("stat-app").textContent = mac.active_app || "--";
@@ -99,22 +121,57 @@
       mediaText.textContent = media.artist ? `${media.title} — ${media.artist}` : media.title;
       dot.classList.toggle("playing", media.state === "playing");
     } else {
-      mediaText.textContent = "No active media";
+      mediaText.textContent = "MEDIA STANDBY";
       dot.classList.remove("playing");
     }
 
+    const camoEl = document.getElementById("camo-status");
+    if (mac.camo_active) {
+      camoEl.textContent = "CAMO ACTIVE";
+      camoEl.className = "text-ok";
+    } else {
+      camoEl.textContent = "CAMO STANDBY";
+      camoEl.className = "";
+    }
+
     const phoneEl = document.getElementById("phone-status");
+    const batDot = document.getElementById("bat-dot");
     if (phone.connected && phone.capacity != null) {
       const curr = phone.current_ma != null ? ` · ${phone.current_ma} mA` : "";
       const temp = phone.temp_c != null ? ` · ${phone.temp_c}°C` : "";
       phoneEl.textContent = `BAT ${phone.capacity}% ${phone.mode}${curr}${temp}`;
+      const isWarm = phone.temp_c != null && phone.temp_c >= 38.0;
+      batDot.classList.toggle("dot-warn", isWarm);
+      batDot.classList.toggle("dot-ok", !isWarm);
+      phoneEl.classList.toggle("text-warn", isWarm);
     } else {
       phoneEl.textContent = "BAT --%";
     }
   }
 
-  function setWsStatus(text) {
-    document.getElementById("ws-status").textContent = text;
+  function setWsStatus(text, ok) {
+    const el = document.getElementById("ws-status");
+    el.textContent = text;
+    el.className = ok ? "text-ok" : "";
+  }
+
+  function onConnected() {
+    if (offlineSleepTimer) {
+      clearTimeout(offlineSleepTimer);
+      offlineSleepTimer = null;
+    }
+    window.OrbisNative?.setKeepScreenOn?.(true);
+    setWsStatus("USB LIVE", true);
+  }
+
+  function onDisconnected() {
+    setWsStatus("MAC OFFLINE", false);
+    if (!offlineSleepTimer) {
+      // If Mac shuts down or cable unplugs for >20s, let the AMOLED screen sleep naturally
+      offlineSleepTimer = setTimeout(() => {
+        window.OrbisNative?.setKeepScreenOn?.(false);
+      }, OFFLINE_SLEEP_MS);
+    }
   }
 
   function connectWS() {
@@ -124,16 +181,17 @@
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${location.host}/ws`;
-    setWsStatus("USB CONNECTING");
+    setWsStatus("USB SYNC...", false);
 
     try {
       ws = new WebSocket(url);
     } catch (_) {
+      onDisconnected();
       scheduleReconnect();
       return;
     }
 
-    ws.onopen = () => setWsStatus("USB LIVE");
+    ws.onopen = () => onConnected();
     ws.onmessage = (evt) => {
       try {
         const msg = JSON.parse(evt.data);
@@ -141,7 +199,7 @@
       } catch (_) {}
     };
     ws.onclose = () => {
-      setWsStatus("USB RECONNECTING");
+      onDisconnected();
       scheduleReconnect();
     };
     ws.onerror = () => {
@@ -155,62 +213,30 @@
     }
   }
 
-  function sendAction(action, btn) {
-    if (btn) {
-      btn.classList.add("flash");
-      setTimeout(() => btn.classList.remove("flash"), 180);
-    }
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "action", action }));
-    }
-  }
-
-  function initControls() {
-    document.getElementById("cal-prev").addEventListener("click", () => {
-      calMonth -= 1;
-      if (calMonth < 0) { calMonth = 11; calYear -= 1; }
-      renderCalendar(calYear, calMonth);
-    });
-
-    document.getElementById("cal-next").addEventListener("click", () => {
-      calMonth += 1;
-      if (calMonth > 11) { calMonth = 0; calYear += 1; }
-      renderCalendar(calYear, calMonth);
-    });
-
-    document.getElementById("cal-title").addEventListener("click", () => {
-      const now = new Date();
-      calYear = now.getFullYear();
-      calMonth = now.getMonth();
-      renderCalendar(calYear, calMonth);
-    });
-
-    document.querySelectorAll(".ctrl-btn[data-action]").forEach((btn) => {
-      btn.addEventListener("click", () => sendAction(btn.dataset.action, btn));
-    });
-
-    const fsBtn = document.getElementById("btn-fullscreen");
-    if (window.OrbisNative?.isNativeApp?.()) {
-      fsBtn.style.display = "none";
-      if (fsBtn.previousElementSibling?.classList.contains("sep")) {
-        fsBtn.previousElementSibling.style.display = "none";
-      }
-    } else {
-      fsBtn.addEventListener("click", () => {
-        if (!document.fullscreenElement) {
-          document.documentElement.requestFullscreen?.().catch(() => {});
-        } else {
-          document.exitFullscreen?.().catch(() => {});
+  function initOptionalDeckMode() {
+    const params = new URLSearchParams(location.search);
+    if (params.get("mode") !== "deck") return;
+    const deck = document.getElementById("deck-controls");
+    if (!deck) return;
+    deck.classList.remove("hidden");
+    deck.querySelectorAll(".ctrl-btn[data-action]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        btn.classList.add("flash");
+        setTimeout(() => btn.classList.remove("flash"), 180);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "action", action: btn.dataset.action }));
         }
       });
-    }
+    });
   }
 
   document.addEventListener("DOMContentLoaded", () => {
     window.OrbisBurnIn?.init();
-    initControls();
+    initOptionalDeckMode();
     updateClock();
+    updateNativeSensorStatus();
     setInterval(updateClock, 1000);
+    setInterval(updateNativeSensorStatus, 2500);
     connectWS();
   });
 })();

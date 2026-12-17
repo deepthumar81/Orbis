@@ -120,3 +120,23 @@ Running `acc -t` hung indefinitely inside `release-lock.sh` at `flock 0`.
   - `mAppliedScreenBrightnessOverride=true`, `Display Brightness=0.06` (~25 nits on Visionox `RM692Cx` AMOLED; drops to `0.01` ~5 nits in Dim/Call mode via `OrbisNative.setBrightness()`).
   - Live USB WebSocket connection confirmed (`WebSocket client connected (total=1)`).
   - Security: requests only `android.permission.INTERNET` with `network_security_config.xml` permitting cleartext strictly for `127.0.0.1` and `localhost`.
+
+---
+
+## Phase 3 — Studio Telemetry UI, Ambient Light Caps, Reboot Safety & Camo Auto-Switch (v0.2.0)
+
+### Real-World Practicality Fixes Implemented
+1. **Hardware Ambient Light Sensor with OLED Safety Caps (`MainActivity.java`):**
+   - Verified Moto G31 hardware lux sensor (`MN78911DKDN Light`, `Sensor.TYPE_LIGHT`, works without root on Android 8+).
+   - Implemented an EMA-smoothed (`alpha=0.25`) brightness curve with `±0.015` deadband hysteresis and hard OLED safety caps: `0.08` floor (~35 nits dark room) → `0.28` indoor lit desk → **`0.42` hard daylight cap** (~180 nits max, preventing high-wear 300–500 nit operation).
+   - Calibrated directly against real desk readings (`LUX 8` → `15%` brightness override applied cleanly).
+2. **Mac Shutdown / Reboot / Display-Sleep Lifecycle:**
+   - Added passive CoreGraphics external display-sleep detection (`CGDisplayIsAsleep(CGMainDisplayID())` via `ctypes`, ~0.1ms, zero permissions) alongside `IOConsoleLocked` and `IOPMrootDomain`.
+   - Added dynamic `FLAG_KEEP_SCREEN_ON`: cleared automatically if WebSocket disconnects for >20s so the phone sleeps naturally after Mac shutdown/unplug instead of glowing overnight.
+   - Added `SIGTERM` screen-off hook in `orbis_bridge.py` + `setShowWhenLocked(true)` / `setTurnScreenOn(true)` in `MainActivity.java` + `auto_launch_on_connect` so Mac reboot/login wakes the phone hands-free back into Orbis.
+3. **Passive Camo Studio Auto-Switch:**
+   - Passively checks `pgrep -x "Camo Studio"` (zero camera/mic APIs touched): launches `com.reincubate.camo/.connection.ui.ConnectionUi` when Camo Studio opens, pauses Orbis screen control during calls, and returns automatically to `dev.orbis.companion/.MainActivity` when Camo Studio quits.
+4. **Studio Telemetry Monitor-Distance UI & Visual Verification:**
+   - Removed tiny touch buttons from default monitor mode (preserved under `?mode=deck` for close-up secondary touch-deck devices).
+   - Enforced symmetric `54px` horizontal safe margins (`max(54px, env(safe-area-inset-left/right))`) to clear the `100 px` (`38 CSS px`) center punch-hole in both landscape rotations and after 30-minute layout mirroring.
+   - Visually verified via lossless `2400×1080` device screenshot (`assets/orbis-studio-telemetry-live.png`), confirming `BAT 77% BYPASS · 0 mA · 28.2°C`, `LUX 8 · BRT 15%`, crisp circular today highlight, and full cutout clearance.

@@ -5,9 +5,11 @@ Zero-dependency Python 3 asyncio HTTP + RFC 6455 WebSocket server designed to
 pair a macOS host with a USB-connected Android desk display via `adb reverse`.
 
 Design guarantees:
-- Pure Python standard library (~15 MB RAM, <0.3% CPU, zero pip installs).
+- Pure Python standard library (~15-30 MB RAM, <0.3% CPU, zero pip installs).
 - Binds strictly to 127.0.0.1 (local USB forwarding only, never exposed on LAN).
 - Never accesses camera, microphone, audio-capture, or screen-recording APIs.
+- Passively switches Android between Camo and Orbis when Camo Studio opens/quits.
+- Syncs Mac display sleep, lock, boot, and clean shutdown with the Android screen.
 - Enforces an explicit allowlist for incoming touch actions (no arbitrary exec).
 """
 
@@ -16,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import ctypes
 import hashlib
 import json
 import logging
@@ -51,9 +54,21 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     return cfg
 
 
-async def run_cmd(
-    *args: str, timeout: float = 2.0
-) -> Tuple[int, str, str]:
+def _load_coregraphics() -> Any:
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayIsAsleep.restype = ctypes.c_uint32
+        return cg
+    except Exception:
+        return None
+
+
+_CG = _load_coregraphics()
+
+
+async def run_cmd(*args: str, timeout: float = 2.0) -> Tuple[int, str, str]:
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -166,7 +181,6 @@ class MacTelemetry:
                 continue
             seen_ifaces.add(iface)
             try:
-                # Columns: Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes [Coll]
                 ibytes += int(parts[6])
                 obytes += int(parts[9])
             except ValueError:
@@ -238,12 +252,28 @@ class MacTelemetry:
                     }
         return empty
 
-    async def read_mac_awake(self) -> Tuple[bool, bool]:
-        """Returns (is_awake, is_locked) passively with zero OS permissions."""
-        locked = False
-        awake = True
+    async def is_process_running(self, proc_name: str) -> bool:
+        if not proc_name:
+            return False
+        rc, _, _ = await run_cmd("pgrep", "-x", proc_name, timeout=0.8)
+        return rc == 0
 
-        # Check lock state via IOConsoleLocked
+    async def read_mac_awake(self) -> Tuple[bool, bool, bool]:
+        """Returns (is_awake, is_locked, display_asleep) passively with zero OS permissions."""
+        locked = False
+        sys_awake = True
+        display_asleep = False
+
+        # 1. External/main monitor display sleep via CoreGraphics (0.1ms, zero permissions)
+        if _CG is not None:
+            try:
+                mid = _CG.CGMainDisplayID()
+                if mid and _CG.CGDisplayIsAsleep(mid):
+                    display_asleep = True
+            except Exception:
+                pass
+
+        # 2. Screen lock state via IOConsoleLocked
         try:
             proc = await asyncio.create_subprocess_exec(
                 "ioreg", "-n", "Root", "-d1", "-a",
@@ -263,14 +293,14 @@ class MacTelemetry:
         except Exception:
             pass
 
-        # Check system power state (works on Apple Silicon & Intel)
+        # 3. System power state (works on Apple Silicon & Intel)
         rc, out, _ = await run_cmd("ioreg", "-r", "-c", "IOPMrootDomain", "-d1", timeout=1.5)
         if rc == 0:
             m = re.search(r'"CurrentPowerState"\s*=\s*(\d+)', out)
             if m and int(m.group(1)) < 4:
-                awake = False
+                sys_awake = False
 
-        return awake and not locked, locked
+        return (sys_awake and not locked and not display_asleep), locked, display_asleep
 
     async def read_phone_battery(self, interval: float) -> Dict[str, Any]:
         now = time.monotonic()
@@ -300,7 +330,6 @@ class MacTelemetry:
         usb_powered = bool(re.search(r"USB powered:\s*true", out, re.I))
         ac_powered = bool(re.search(r"AC powered:\s*true", out, re.I))
 
-        # Health2_1 often exposes instantaneous microamp current without root
         curr_ua = find_int(r"\.batteryCurrent\s*=\s*(-?\d+)")
         current_ma = round(curr_ua / 1000.0, 1) if curr_ua is not None else None
         temp_c = round(temp_raw / 10.0, 1) if temp_raw is not None else None
@@ -398,14 +427,14 @@ class WSClient:
                 for i in range(length):
                     data[i] ^= mask_key[i % 4]
 
-            if opcode == 0x8:  # Close
+            if opcode == 0x8:
                 return None
-            if opcode == 0x9:  # Ping
+            if opcode == 0x9:
                 await self.send_pong(bytes(data))
                 continue
-            if opcode == 0xA:  # Pong
+            if opcode == 0xA:
                 continue
-            if opcode == 0x1:  # Text
+            if opcode == 0x1:
                 return data.decode("utf-8", errors="replace")
         return None
 
@@ -419,10 +448,23 @@ class OrbisBridge:
         self.clients: Set[WSClient] = set()
         self.latest_payload: Dict[str, Any] = {}
         self._last_awake: Optional[bool] = None
+        self._last_camo_active: Optional[bool] = None
         self._last_adb_device_present = False
         self._stop_event = asyncio.Event()
+        self._shutdown_by_sigterm = False
 
-    async def ensure_adb_reverse(self) -> bool:
+    async def _launch_android_component(self, component: str) -> bool:
+        if not component:
+            return False
+        rc, _, err = await run_cmd(
+            self.adb_bin, "shell", "am", "start", "-n", component, timeout=3.0
+        )
+        if rc != 0:
+            LOG.warning("Failed to launch %s: %s", component, err.strip())
+            return False
+        return True
+
+    async def ensure_adb_reverse(self, awake: bool, camo_active: bool) -> bool:
         if not self.cfg.get("auto_adb_reverse", True):
             return False
         port = int(self.cfg["port"])
@@ -443,12 +485,45 @@ class OrbisBridge:
             if rc_rev == 0:
                 LOG.info("USB adb reverse active: tcp:%d -> tcp:%d", port, port)
                 self._last_adb_device_present = True
+                # Auto-wake & launch Orbis on fresh USB connect / Mac boot (unless Camo is active)
+                if awake and not camo_active and self.cfg.get("auto_launch_on_connect", True):
+                    await run_cmd(self.adb_bin, "shell", "input", "keyevent", "224", timeout=2.5)
+                    orbis_comp = str(self.cfg.get("orbis_android_component", ""))
+                    if await self._launch_android_component(orbis_comp):
+                        LOG.info("Auto-launched Orbis on newly connected Android device")
                 return True
             LOG.warning("adb reverse failed: %s", err_rev.strip())
             return False
         return True
 
-    async def sync_phone_screen(self, awake: bool) -> None:
+    async def sync_camo_mode(self, camo_active: bool, awake: bool) -> None:
+        if not self.cfg.get("auto_switch_camo", True):
+            return
+        if self._last_camo_active is None:
+            self._last_camo_active = camo_active
+            return
+        if camo_active == self._last_camo_active:
+            return
+        self._last_camo_active = camo_active
+
+        if not self._last_adb_device_present:
+            return
+
+        if camo_active:
+            camo_comp = str(self.cfg.get("camo_android_component", ""))
+            LOG.info("Camo Studio opened on Mac -> switching phone to %s", camo_comp)
+            await run_cmd(self.adb_bin, "shell", "input", "keyevent", "224", timeout=2.5)
+            await self._launch_android_component(camo_comp)
+        else:
+            LOG.info("Camo Studio closed on Mac -> returning phone to Orbis")
+            await asyncio.sleep(1.5)
+            self._last_adb_device_present = False
+            await self.ensure_adb_reverse(awake=awake, camo_active=False)
+            if awake:
+                orbis_comp = str(self.cfg.get("orbis_android_component", ""))
+                await self._launch_android_component(orbis_comp)
+
+    async def sync_phone_screen(self, awake: bool, camo_active: bool) -> None:
         if not self.cfg.get("sleep_sync", True):
             return
         if self._last_awake is None:
@@ -457,31 +532,41 @@ class OrbisBridge:
         if awake == self._last_awake:
             return
         self._last_awake = awake
+
+        # Never fight Camo while the user is actively running Camo Studio
+        if camo_active:
+            return
+
         if not awake:
-            LOG.info("Mac locked/asleep -> turning Android screen OFF (keyevent 223)")
+            LOG.info("Mac display asleep/locked -> turning Android screen OFF (keyevent 223)")
             await run_cmd(self.adb_bin, "shell", "input", "keyevent", "223", timeout=2.5)
         else:
-            LOG.info("Mac unlocked/awake -> waking Android screen (keyevent 224)")
-            self._last_adb_device_present = False  # force fresh adb reverse on wake
-            await self.ensure_adb_reverse()
+            LOG.info("Mac awake/unlocked -> waking Android screen (keyevent 224)")
+            self._last_adb_device_present = False
+            await self.ensure_adb_reverse(awake=True, camo_active=False)
             await run_cmd(self.adb_bin, "shell", "input", "keyevent", "224", timeout=2.5)
+            orbis_comp = str(self.cfg.get("orbis_android_component", ""))
+            await self._launch_android_component(orbis_comp)
 
     async def collect_snapshot(self) -> Dict[str, Any]:
+        camo_proc = str(self.cfg.get("camo_process_name", "Camo Studio"))
         cpu_task = self.telemetry.read_cpu()
         ram_task = self.telemetry.read_ram()
         net_task = self.telemetry.read_net()
         app_task = self.telemetry.read_active_app()
         media_task = self.telemetry.read_now_playing()
         awake_task = self.telemetry.read_mac_awake()
+        camo_task = self.telemetry.is_process_running(camo_proc)
 
-        (cpu_pct, load_avg), ram, net, active_app, media, (awake, locked) = (
+        (cpu_pct, load_avg), ram, net, active_app, media, (awake, locked, disp_asleep), camo_active = (
             await asyncio.gather(
-                cpu_task, ram_task, net_task, app_task, media_task, awake_task
+                cpu_task, ram_task, net_task, app_task, media_task, awake_task, camo_task
             )
         )
 
-        await self.ensure_adb_reverse()
-        await self.sync_phone_screen(awake)
+        await self.ensure_adb_reverse(awake=awake, camo_active=camo_active)
+        await self.sync_camo_mode(camo_active=camo_active, awake=awake)
+        await self.sync_phone_screen(awake=awake, camo_active=camo_active)
 
         phone = self.telemetry.phone_state
         if self.cfg.get("read_phone_battery", True):
@@ -495,6 +580,8 @@ class OrbisBridge:
             "mac": {
                 "awake": awake,
                 "locked": locked,
+                "display_asleep": disp_asleep,
+                "camo_active": camo_active,
                 "cpu_pct": cpu_pct,
                 "load_avg": list(load_avg),
                 "ram": ram,
@@ -689,9 +776,7 @@ class OrbisBridge:
             await client.close()
             LOG.info("WebSocket client disconnected (total=%d)", len(self.clients))
 
-    async def _serve_static(
-        self, writer: asyncio.StreamWriter, req_path: str
-    ) -> None:
+    async def _serve_static(self, writer: asyncio.StreamWriter, req_path: str) -> None:
         rel = "index.html" if req_path in ("/", "") else req_path.lstrip("/")
         target = (UI_DIR / rel).resolve()
         if not str(target).startswith(str(UI_DIR)) or not target.is_file():
@@ -721,12 +806,16 @@ class OrbisBridge:
         except Exception:
             pass
 
+    def _on_signal(self, sig: int) -> None:
+        if sig == signal.SIGTERM:
+            self._shutdown_by_sigterm = True
+        self._stop_event.set()
+
     async def run(self) -> None:
         await self.telemetry.init()
         host = str(self.cfg.get("host", "127.0.0.1"))
         port = int(self.cfg.get("port", 8765))
 
-        # Initial snapshot before accepting traffic
         await self.collect_snapshot()
 
         server = await asyncio.start_server(self.handle_client, host, port)
@@ -735,7 +824,7 @@ class OrbisBridge:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.add_signal_handler(sig, self._stop_event.set)
+                loop.add_signal_handler(sig, self._on_signal, sig)
             except NotImplementedError:
                 pass
 
@@ -744,6 +833,17 @@ class OrbisBridge:
             await self._stop_event.wait()
         finally:
             poller.cancel()
+            # On clean Mac shutdown/logout (SIGTERM), put phone AMOLED to sleep
+            if (
+                self._shutdown_by_sigterm
+                and self.cfg.get("sleep_sync", True)
+                and self.cfg.get("sleep_phone_on_shutdown", True)
+                and self._last_adb_device_present
+                and not self._last_camo_active
+            ):
+                LOG.info("Bridge stopping via SIGTERM -> turning Android screen OFF")
+                await run_cmd(self.adb_bin, "shell", "input", "keyevent", "223", timeout=2.0)
+
             for client in list(self.clients):
                 await client.close()
             server.close()

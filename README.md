@@ -4,6 +4,8 @@
 
 Orbis pairs an ultra-lightweight, zero-dependency macOS companion bridge with a decoupled pure-black (`#000000`) AMOLED desk interface over local USB (`adb reverse`), alongside reproducible Linux/Android kernel battery-bypass documentation for permanently mounted 12+ hr/day setups.
 
+![Orbis Studio Telemetry running live on Moto G31 AMOLED](assets/orbis-studio-telemetry-live.png)
+
 ---
 
 ## Why Orbis?
@@ -16,7 +18,9 @@ Using an older Android phone mounted above a monitor (for example, as a high-qua
 Orbis solves both cleanly:
 - **True `0 mA` Battery Idle / Bypass (Optional, Rooted Android):** Uses kernel charging power-path control via ACC (`/proc/mtk_battery_cmd/current_cmd`) so the phone runs directly off USB power while holding the battery in the low-stress `45%–60%` range—**without ever disconnecting USB data**.
 - **Works on Any Android Phone (No Root Needed for Core Companion):** The USB WebSocket bridge, Mac stats HUD, Now Playing strip, touch controls, normal month calendar, and Mac sleep/lock sync work on **both rooted and non-rooted Android 8/9+ phones**.
-- **AMOLED Burn-In Engine:** True `#000000` (`0.0` nit) background, subtle 60-second pixel drift, 30-minute automatic layout mirroring, tap-to-blackout mode for calls, and automatic screen-off whenever your Mac sleeps or locks.
+- **AMOLED Burn-In & Ambient Light Engine:** True `#000000` (`0.0` nit) background, hardware ambient light sensor (`Sensor.TYPE_LIGHT`, non-root) with smoothed OLED safety caps (`8%` dark floor → `42%` hard daylight cap), symmetric punch-hole safe margins, 60-second pixel drift, 30-minute automatic layout mirroring, and automatic screen-off whenever your Mac locks, sleeps displays (`CGDisplayIsAsleep`), or shuts down.
+- **On-Demand Camo Studio Auto-Switch:** Passively detects when `Camo Studio` opens on macOS (zero camera/mic API access), switches the phone to Camo automatically, steps aside during calls, and returns straight back to Orbis when you quit Camo Studio.
+- **Hands-Free Mac Reboot & Shutdown Recovery:** Releases `FLAG_KEEP_SCREEN_ON` automatically if the Mac disconnects for >20s (so the phone sleeps overnight instead of staying lit), turns the screen off on clean `SIGTERM` shutdown, and auto-wakes over the lock screen (`setShowWhenLocked` + `setTurnScreenOn`) when your Mac boots back up.
 - **Zero Interference & Ultra-Low Resource Footprint:** Pure Python 3 standard-library bridge (`~15 MB` RAM, `<0.3%` CPU, zero `pip` installs, zero `sudo`). **Never touches camera, microphone, audio-capture, or screen-recording APIs**—100% safe alongside Camo, Zoom, Meet, OBS, or screen recorders.
 - **1-Command Stop & Removal:** `./scripts/stop.sh` and `./scripts/uninstall.sh` leave zero stray background processes or system modifications.
 
