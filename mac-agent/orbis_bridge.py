@@ -465,10 +465,10 @@ class OrbisBridge:
         return True
 
     async def ensure_adb_reverse(self, awake: bool, camo_active: bool) -> bool:
-        if not self.cfg.get("auto_adb_reverse", True):
+        if camo_active or not self.cfg.get("auto_adb_reverse", True):
             return False
         port = int(self.cfg["port"])
-        rc, out, _ = await run_cmd(self.adb_bin, "devices", timeout=2.0)
+        rc, out, _ = await run_cmd(self.adb_bin, "devices", timeout=2.5)
         if rc != 0:
             self._last_adb_device_present = False
             return False
@@ -486,7 +486,7 @@ class OrbisBridge:
                 LOG.info("USB adb reverse active: tcp:%d -> tcp:%d", port, port)
                 self._last_adb_device_present = True
                 # Auto-wake & launch Orbis on fresh USB connect / Mac boot (unless Camo is active)
-                if awake and not camo_active and self.cfg.get("auto_launch_on_connect", True):
+                if awake and self.cfg.get("auto_launch_on_connect", True):
                     await run_cmd(self.adb_bin, "shell", "input", "keyevent", "224", timeout=2.5)
                     orbis_comp = str(self.cfg.get("orbis_android_component", ""))
                     if await self._launch_android_component(orbis_comp):
@@ -501,27 +501,31 @@ class OrbisBridge:
             return
         if self._last_camo_active is None:
             self._last_camo_active = camo_active
+            if camo_active:
+                LOG.info("Camo Studio already running at startup -> releasing ADB server for USBKit")
+                await run_cmd(self.adb_bin, "kill-server", timeout=2.5)
+                self._last_adb_device_present = False
             return
         if camo_active == self._last_camo_active:
             return
         self._last_camo_active = camo_active
 
-        if not self._last_adb_device_present:
-            return
-
         if camo_active:
             camo_comp = str(self.cfg.get("camo_android_component", ""))
-            LOG.info("Camo Studio opened on Mac -> switching phone to %s", camo_comp)
-            await run_cmd(self.adb_bin, "shell", "input", "keyevent", "224", timeout=2.5)
-            await self._launch_android_component(camo_comp)
+            if self._last_adb_device_present:
+                LOG.info("Camo Studio opened on Mac -> launching %s and releasing USB ADB lock", camo_comp)
+                await run_cmd(self.adb_bin, "shell", "input", "keyevent", "224", timeout=2.5)
+                await self._launch_android_component(camo_comp)
+            else:
+                LOG.info("Camo Studio opened on Mac -> releasing USB ADB lock")
+            # Release macOS exclusive USB interface lock so Camo's USBKit.framework can claim the phone
+            await run_cmd(self.adb_bin, "kill-server", timeout=2.5)
+            self._last_adb_device_present = False
         else:
-            LOG.info("Camo Studio closed on Mac -> returning phone to Orbis")
-            await asyncio.sleep(1.5)
+            LOG.info("Camo Studio closed on Mac -> reclaiming ADB and returning phone to Orbis")
+            await asyncio.sleep(2.0)
             self._last_adb_device_present = False
             await self.ensure_adb_reverse(awake=awake, camo_active=False)
-            if awake:
-                orbis_comp = str(self.cfg.get("orbis_android_component", ""))
-                await self._launch_android_component(orbis_comp)
 
     async def sync_phone_screen(self, awake: bool, camo_active: bool) -> None:
         if not self.cfg.get("sleep_sync", True):
@@ -564,12 +568,14 @@ class OrbisBridge:
             )
         )
 
-        await self.ensure_adb_reverse(awake=awake, camo_active=camo_active)
+        # Handle Camo USB handoff FIRST; never invoke adb while Camo Studio holds USBKit
         await self.sync_camo_mode(camo_active=camo_active, awake=awake)
-        await self.sync_phone_screen(awake=awake, camo_active=camo_active)
+        if not camo_active:
+            await self.ensure_adb_reverse(awake=awake, camo_active=False)
+            await self.sync_phone_screen(awake=awake, camo_active=False)
 
         phone = self.telemetry.phone_state
-        if self.cfg.get("read_phone_battery", True):
+        if not camo_active and self.cfg.get("read_phone_battery", True):
             phone = await self.telemetry.read_phone_battery(
                 float(self.cfg.get("phone_poll_interval_sec", 15.0))
             )
