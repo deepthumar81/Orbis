@@ -44,6 +44,25 @@ from ddc_controller import (
     VCP_BRIGHTNESS,
     VCP_CONTRAST,
 )
+try:
+    from usb_aoa_reset import (
+        find_aoa_devices,
+        has_usb_adb_interface,
+        reset_aoa_device,
+        reset_usb_adb_device,
+    )
+except Exception:  # pragma: no cover - optional if module removed
+    def find_aoa_devices() -> List[Dict[str, Any]]:  # type: ignore[misc]
+        return []
+
+    def has_usb_adb_interface() -> bool:  # type: ignore[misc]
+        return False
+
+    def reset_aoa_device(target_serial: Optional[str] = None) -> Tuple[bool, str]:  # type: ignore[misc]
+        return False, "usb_aoa_reset_unavailable"
+
+    def reset_usb_adb_device(target_serial: Optional[str] = None) -> Tuple[bool, str]:  # type: ignore[misc]
+        return False, "usb_aoa_reset_unavailable"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 UI_DIR = (ROOT_DIR / "ui").resolve()
@@ -79,12 +98,15 @@ def _load_coregraphics() -> Any:
 _CG = _load_coregraphics()
 
 
-async def run_cmd(*args: str, timeout: float = 2.0) -> Tuple[int, str, str]:
+async def run_cmd(
+    *args: str, timeout: float = 2.0, env: Optional[Dict[str, str]] = None
+) -> Tuple[int, str, str]:
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=env,
         )
         try:
             out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -106,8 +128,9 @@ async def run_cmd(*args: str, timeout: float = 2.0) -> Tuple[int, str, str]:
 class MacTelemetry:
     """Passive, zero-permission macOS telemetry and lifecycle monitor."""
 
-    def __init__(self, adb_bin: str) -> None:
+    def __init__(self, adb_bin: str, adb_env: Optional[Dict[str, str]] = None) -> None:
         self.adb_bin = adb_bin
+        self.adb_env = adb_env
         self.ncpu = os.cpu_count() or 1
         self.mem_total_bytes = 0
         self._last_net: Optional[Tuple[float, int, int]] = None
@@ -325,7 +348,7 @@ class MacTelemetry:
         if serial:
             cmd.extend(["-s", serial])
         cmd.extend(["shell", "dumpsys", "battery"])
-        rc, out, _ = await run_cmd(*cmd, timeout=2.5)
+        rc, out, _ = await run_cmd(*cmd, timeout=4.0, env=self.adb_env)
         if rc != 0 or "level:" not in out:
             self.phone_state = {
                 "connected": False,
@@ -456,22 +479,37 @@ class WSClient:
         return None
 
 
-def resolve_adb_bin(configured: str) -> str:
-    """Resolve adb binary; prefer Iriun's bundled adb when installed to share port 5037 cleanly."""
+def resolve_adb_bin(configured: str, prefer_iriun_adb: bool = False) -> str:
+    """Resolve adb binary; prefer system adb (native IOKit) unless Iriun webcam uses shared adb."""
     if configured and configured != "auto":
         return shutil.which(configured) or configured
     iriun_adb = Path("/Applications/IriunWebcam.app/Contents/MacOS/adb")
+    if prefer_iriun_adb and iriun_adb.is_file() and os.access(iriun_adb, os.X_OK):
+        return str(iriun_adb)
+    sys_adb = shutil.which("adb")
+    if sys_adb:
+        return sys_adb
+    hb_adb = Path("/opt/homebrew/bin/adb")
+    if hb_adb.is_file() and os.access(hb_adb, os.X_OK):
+        return str(hb_adb)
     if iriun_adb.is_file() and os.access(iriun_adb, os.X_OK):
         return str(iriun_adb)
-    return shutil.which("adb") or "adb"
+    return "adb"
 
 
 class OrbisBridge:
     def __init__(self, cfg: Dict[str, Any]) -> None:
         self.cfg = cfg
-        self.adb_bin = resolve_adb_bin(str(cfg.get("adb_path", "auto")))
+        webcam_uses_adb = bool(cfg.get("webcam_uses_adb", True))
+        webcam_proc = str(
+            cfg.get("webcam_process_name", cfg.get("camo_process_name", "IriunWebcam"))
+        ).lower()
+        self._prefer_iriun_adb = webcam_uses_adb and ("iriun" in webcam_proc)
+        self.adb_bin = resolve_adb_bin(
+            str(cfg.get("adb_path", "auto")), prefer_iriun_adb=self._prefer_iriun_adb
+        )
         self.allowed_actions: Set[str] = set(cfg.get("allowed_actions", []))
-        self.telemetry = MacTelemetry(self.adb_bin)
+        self.telemetry = MacTelemetry(self.adb_bin, adb_env=self._adb_env())
         self.ddc_enabled = bool(cfg.get("ddc_enabled", True))
         self.ddc: Optional[DDCController] = (
             DDCController(cache_ttl_sec=float(cfg.get("ddc_cache_ttl_sec", 30.0)))
@@ -488,8 +526,29 @@ class OrbisBridge:
         self._reversed_serials: Set[str] = set()
         self._hud_serial: Optional[str] = None
         self._deck_serial: Optional[str] = None
+        self._last_known_hud_serial: Optional[str] = (
+            str(cfg.get("hud_serial", "")).strip() or None
+        )
+        self._last_orphan_aoa_check: float = 0.0
+        self._last_adb_heal_check: float = 0.0
+        self._has_any_adb_entry: bool = False
         self._stop_event = asyncio.Event()
         self._shutdown_by_sigterm = False
+
+    def _adb_env(self) -> Optional[Dict[str, str]]:
+        return None
+
+    async def _run_adb(
+        self, *args: str, serial: Optional[str] = None, timeout: float = 4.0
+    ) -> Tuple[int, str, str]:
+        return await run_cmd(
+            *self._adb_cmd(serial, *args), timeout=timeout, env=self._adb_env()
+        )
+
+    async def _restart_adb_server(self) -> None:
+        await self._run_adb("kill-server", timeout=2.5)
+        await asyncio.sleep(0.4)
+        await self._run_adb("start-server", timeout=8.0)
 
     def _adb_cmd(self, serial: Optional[str], *args: str) -> List[str]:
         cmd = [self.adb_bin]
@@ -499,14 +558,19 @@ class OrbisBridge:
         return cmd
 
     async def _list_authorized_serials(self) -> List[str]:
-        rc, out, _ = await run_cmd(self.adb_bin, "devices", timeout=2.5)
+        rc, out, _ = await self._run_adb("devices", timeout=8.0)
         if rc != 0:
+            self._has_any_adb_entry = False
             return []
         serials: List[str] = []
+        any_entry = False
         for ln in out.splitlines()[1:]:
             parts = ln.strip().split()
-            if len(parts) >= 2 and parts[1] == "device":
-                serials.append(parts[0])
+            if len(parts) >= 2:
+                any_entry = True
+                if parts[1] == "device":
+                    serials.append(parts[0])
+        self._has_any_adb_entry = any_entry
         return serials
 
     def _resolve_roles(self, serials: List[str]) -> Tuple[Optional[str], Optional[str]]:
@@ -538,7 +602,7 @@ class OrbisBridge:
         args = ["shell", "am", "start", "-n", component]
         if mode:
             args.extend(["--es", "mode", mode])
-        rc, _, err = await run_cmd(*self._adb_cmd(serial, *args), timeout=3.0)
+        rc, _, err = await self._run_adb(*args, serial=serial, timeout=5.0)
         if rc != 0:
             LOG.warning("Failed to launch %s (%s): %s", component, serial or "default", err.strip())
             return False
@@ -559,13 +623,15 @@ class OrbisBridge:
 
         self._reversed_serials &= set(serials)
         self._hud_serial, self._deck_serial = self._resolve_roles(serials)
+        if self._hud_serial:
+            self._last_known_hud_serial = self._hud_serial
         port = int(self.cfg["port"])
 
         for ser in serials:
             if ser in self._reversed_serials:
                 continue
-            rc_rev, _, err_rev = await run_cmd(
-                *self._adb_cmd(ser, "reverse", f"tcp:{port}", f"tcp:{port}"), timeout=2.5
+            rc_rev, _, err_rev = await self._run_adb(
+                "reverse", f"tcp:{port}", f"tcp:{port}", serial=ser, timeout=5.0
             )
             if rc_rev == 0:
                 LOG.info("USB adb reverse active [%s]: tcp:%d -> tcp:%d", ser, port, port)
@@ -573,7 +639,7 @@ class OrbisBridge:
                 if awake and self.cfg.get("auto_launch_on_connect", True):
                     is_deck = ser == self._deck_serial
                     if is_deck or not webcam_active:
-                        await run_cmd(*self._adb_cmd(ser, "shell", "input", "keyevent", "224"), timeout=2.5)
+                        await self._run_adb("shell", "input", "keyevent", "224", serial=ser, timeout=2.5)
                         orbis_comp = str(self.cfg.get("orbis_android_component", ""))
                         mode = "deck" if is_deck else "hud"
                         if await self._launch_android_component(orbis_comp, serial=ser, mode=mode):
@@ -583,10 +649,205 @@ class OrbisBridge:
 
         return bool(self._reversed_serials)
 
+    async def _start_aoa_root_handoff(self, serial: Optional[str]) -> bool:
+        """Deploy single-instance root watchdog on phone for ADB <-> USB AOA handoff."""
+        if not serial:
+            return False
+        rc_su, out_su, _ = await self._run_adb(
+            "shell", "su -c 'id -u'", serial=serial, timeout=3.5
+        )
+        if rc_su != 0 or out_su.strip() != "0":
+            LOG.warning(
+                "Root (su) unavailable on %s for AOA handoff; falling back to adb kill-server",
+                serial,
+            )
+            return False
+
+        connect_timeout = max(5, int(self.cfg.get("webcam_aoa_connect_timeout_sec", 25)))
+        max_session = max(60, int(self.cfg.get("webcam_aoa_max_session_sec", 14400)))
+        script = f"""#!/system/bin/sh
+PIDFILE=/data/local/tmp/orbis_aoa_handoff.pid
+LOG=/data/local/tmp/orbis_aoa_handoff.log
+CONNECT_TIMEOUT={connect_timeout}
+MAX_SESSION={max_session}
+
+if [ -f "$PIDFILE" ]; then
+  OLDPID=$(cat "$PIDFILE" 2>/dev/null)
+  if [ -n "$OLDPID" ] && [ "$OLDPID" != "$$" ]; then
+    kill "$OLDPID" 2>/dev/null || true
+    sleep 0.2
+  fi
+fi
+echo "$$" > "$PIDFILE"
+echo "START $(date +%H:%M:%S) pid=$$" > "$LOG"
+
+restore_adb() {{
+  REASON="$1"
+  STATE_NOW=$(getprop sys.usb.state)
+  echo "$REASON $(date +%H:%M:%S) usb=$STATE_NOW" >> "$LOG"
+  setprop persist.sys.usb.config adb
+  settings put global adb_enabled 1
+  echo "ADB_RESTORED $(date +%H:%M:%S) usb=$(getprop sys.usb.state)" >> "$LOG"
+  rm -f "$PIDFILE"
+}}
+
+settings put global adb_enabled 0
+
+entered=0
+i=0
+while [ "$i" -lt "$CONNECT_TIMEOUT" ]; do
+  sleep 1
+  STATE=$(getprop sys.usb.state)
+  case "$STATE" in
+    *accessory*)
+      entered=1
+      echo "AOA_ENTERED $(date +%H:%M:%S) usb=$STATE" >> "$LOG"
+      break
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+if [ "$entered" -ne 1 ]; then
+  restore_adb "CONNECT_TIMEOUT"
+  exit 0
+fi
+
+j=0
+while [ "$j" -lt "$MAX_SESSION" ]; do
+  sleep 1
+  STATE=$(getprop sys.usb.state)
+  case "$STATE" in
+    *accessory*)
+      ;;
+    *)
+      sleep 0.5 2>/dev/null || sleep 1
+      STATE2=$(getprop sys.usb.state)
+      case "$STATE2" in
+        *accessory*)
+          ;;
+        *)
+          restore_adb "AOA_EXITED"
+          exit 0
+          ;;
+      esac
+      ;;
+  esac
+  j=$((j + 1))
+done
+
+restore_adb "MAX_SESSION_TIMEOUT"
+exit 0
+"""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self._adb_cmd(
+                    serial,
+                    "shell",
+                    "su -c 'cat > /data/local/tmp/orbis_aoa_handoff.sh && chmod 0700 /data/local/tmp/orbis_aoa_handoff.sh'",
+                ),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._adb_env(),
+            )
+            _, err_b = await asyncio.wait_for(
+                proc.communicate(input=script.encode("utf-8")), timeout=4.5
+            )
+            if proc.returncode != 0:
+                LOG.warning(
+                    "Failed to upload AOA watchdog to %s: %s",
+                    serial,
+                    err_b.decode("utf-8", errors="replace").strip(),
+                )
+                return False
+        except Exception as exc:
+            LOG.warning("Failed to upload AOA watchdog to %s: %s", serial, exc)
+            return False
+
+        rc_bg, _, err_bg = await self._run_adb(
+            "shell",
+            "su -c 'nohup sh /data/local/tmp/orbis_aoa_handoff.sh >/dev/null 2>&1 </dev/null &'",
+            serial=serial,
+            timeout=3.5,
+        )
+        if rc_bg != 0:
+            LOG.warning("Failed to start AOA watchdog on %s: %s", serial, err_bg.strip())
+            return False
+        LOG.info("Started root USB AOA handoff watchdog on %s", serial)
+        return True
+
+    async def _reset_aoa_and_restore(self, awake: bool) -> None:
+        """Reset attached AOA device via IOKit/uhubctl and wait for ADB + Orbis HUD."""
+        target_ser = self._last_known_hud_serial
+        await asyncio.sleep(1.8)
+        ok, detail = await asyncio.to_thread(reset_aoa_device, target_ser)
+        LOG.info("USB AOA reset attempt (%s): ok=%s (%s)", target_ser or "any", ok, detail)
+
+        self._reversed_serials.clear()
+        restarted_adb = False
+        reenum_adb = False
+        for attempt in range(6):
+            await asyncio.sleep(2.0)
+            if attempt in (0, 2):
+                aoa_left = await asyncio.to_thread(find_aoa_devices)
+                matching_left = [
+                    d
+                    for d in aoa_left
+                    if not target_ser or not d.get("serial") or d.get("serial") == target_ser
+                ]
+                if matching_left:
+                    ok_r, detail_r = await asyncio.to_thread(reset_aoa_device, target_ser)
+                    LOG.info(
+                        "USB AOA retry (%s): ok=%s (%s)",
+                        target_ser or "any",
+                        ok_r,
+                        detail_r,
+                    )
+                    continue
+            await self.ensure_adb_reverse(awake=awake, webcam_active=False)
+            if self._hud_serial:
+                if awake and not self.cfg.get("auto_launch_on_connect", True):
+                    orbis_comp = str(self.cfg.get("orbis_android_component", ""))
+                    await self._launch_android_component(
+                        orbis_comp, serial=self._hud_serial, mode="hud"
+                    )
+                break
+            if (
+                attempt in (2, 3)
+                and not restarted_adb
+                and not self._has_any_adb_entry
+                and await asyncio.to_thread(has_usb_adb_interface)
+            ):
+                restarted_adb = True
+                LOG.warning(
+                    "USB ADB interface present on macOS but missed by adb -> restarting adb server"
+                )
+                await self._restart_adb_server()
+                await self.ensure_adb_reverse(awake=awake, webcam_active=False)
+                if self._hud_serial:
+                    break
+                if (
+                    not reenum_adb
+                    and not self._has_any_adb_entry
+                    and await asyncio.to_thread(has_usb_adb_interface)
+                ):
+                    reenum_adb = True
+                    LOG.warning(
+                        "ADB interface still wedged -> re-enumerating USB ADB device (%s)",
+                        target_ser or "any",
+                    )
+                    await asyncio.to_thread(reset_usb_adb_device, target_ser)
+                    await asyncio.sleep(2.0)
+                    await self.ensure_adb_reverse(awake=awake, webcam_active=False)
+                    if self._hud_serial:
+                        break
+
     async def sync_webcam_mode(self, webcam_active: bool, awake: bool) -> None:
         if not self.cfg.get("auto_switch_webcam", self.cfg.get("auto_switch_camo", True)):
             return
         webcam_uses_adb = bool(self.cfg.get("webcam_uses_adb", True))
+        aoa_root_handoff = bool(self.cfg.get("webcam_aoa_root_handoff", False))
         webcam_proc = str(self.cfg.get("webcam_process_name", self.cfg.get("camo_process_name", "IriunWebcam")))
         webcam_comp = str(
             self.cfg.get("webcam_android_component", self.cfg.get("camo_android_component", ""))
@@ -595,35 +856,70 @@ class OrbisBridge:
         if self._last_webcam_active is None:
             self._last_webcam_active = webcam_active
             if webcam_active and not webcam_uses_adb:
+                if aoa_root_handoff:
+                    aoa_devs = await asyncio.to_thread(find_aoa_devices)
+                    if aoa_devs:
+                        LOG.info("%s + USB AOA already active at startup", webcam_proc)
+                        return
+                    serials = await self._list_authorized_serials()
+                    if serials:
+                        self._connected_serials = serials
+                        self._hud_serial, self._deck_serial = self._resolve_roles(serials)
+                        if self._hud_serial:
+                            self._last_known_hud_serial = self._hud_serial
+                            await self._run_adb("shell", "input", "keyevent", "224", serial=self._hud_serial, timeout=2.5)
+                            await self._run_adb("shell", "wm", "dismiss-keyguard", serial=self._hud_serial, timeout=2.0)
+                            await self._launch_android_component(webcam_comp, serial=self._hud_serial)
+                            await asyncio.sleep(0.5)
+                            if await self._start_aoa_root_handoff(self._hud_serial):
+                                self._reversed_serials.discard(self._hud_serial)
+                                return
                 LOG.info("%s already running at startup -> releasing ADB server", webcam_proc)
-                await run_cmd(self.adb_bin, "kill-server", timeout=2.5)
+                await self._run_adb("kill-server", timeout=2.5)
                 self._reversed_serials.clear()
             return
         if webcam_active == self._last_webcam_active:
             return
         self._last_webcam_active = webcam_active
 
-        hud_ser = self._hud_serial
+        hud_ser = self._hud_serial or self._last_known_hud_serial
         if webcam_active:
             if webcam_uses_adb:
                 LOG.info("%s opened on Mac -> waiting 2s for ADB init, then switching HUD (%s) to %s", webcam_proc, hud_ser or "default", webcam_comp)
                 await asyncio.sleep(2.0)
                 if hud_ser or not self._connected_serials:
-                    await run_cmd(*self._adb_cmd(hud_ser, "shell", "input", "keyevent", "224"), timeout=2.5)
-                    await run_cmd(*self._adb_cmd(hud_ser, "shell", "wm", "dismiss-keyguard"), timeout=2.0)
+                    await self._run_adb("shell", "input", "keyevent", "224", serial=hud_ser, timeout=2.5)
+                    await self._run_adb("shell", "wm", "dismiss-keyguard", serial=hud_ser, timeout=2.0)
                     await self._launch_android_component(webcam_comp, serial=hud_ser)
                 self._reversed_serials.clear()
                 await self.ensure_adb_reverse(awake=awake, webcam_active=True)
             else:
-                if hud_ser and hud_ser in self._reversed_serials:
+                if not hud_ser:
+                    serials = await self._list_authorized_serials()
+                    if serials:
+                        self._connected_serials = serials
+                        self._hud_serial, self._deck_serial = self._resolve_roles(serials)
+                        hud_ser = self._hud_serial
+                        if hud_ser:
+                            self._last_known_hud_serial = hud_ser
+                if hud_ser:
                     LOG.info("%s opened on Mac -> switching HUD (%s) to %s", webcam_proc, hud_ser, webcam_comp)
-                    await run_cmd(*self._adb_cmd(hud_ser, "shell", "input", "keyevent", "224"), timeout=2.5)
-                    await run_cmd(*self._adb_cmd(hud_ser, "shell", "wm", "dismiss-keyguard"), timeout=2.0)
+                    await self._run_adb("shell", "input", "keyevent", "224", serial=hud_ser, timeout=2.5)
+                    await self._run_adb("shell", "wm", "dismiss-keyguard", serial=hud_ser, timeout=2.0)
                     await self._launch_android_component(webcam_comp, serial=hud_ser)
+                    if aoa_root_handoff:
+                        await asyncio.sleep(0.5)
+                        if await self._start_aoa_root_handoff(hud_ser):
+                            self._reversed_serials.discard(hud_ser)
+                            return
                 LOG.info("Releasing USB ADB server for non-ADB webcam (%s)", webcam_proc)
-                await run_cmd(self.adb_bin, "kill-server", timeout=2.5)
+                await self._run_adb("kill-server", timeout=2.5)
                 self._reversed_serials.clear()
         else:
+            if not webcam_uses_adb and aoa_root_handoff:
+                LOG.info("%s closed on Mac -> resetting USB AOA device to restore ADB & Orbis HUD", webcam_proc)
+                await self._reset_aoa_and_restore(awake=awake)
+                return
             LOG.info("%s closed on Mac -> returning HUD to Orbis", webcam_proc)
             await asyncio.sleep(2.5)
             self._reversed_serials.clear()
@@ -631,7 +927,7 @@ class OrbisBridge:
             if not self._reversed_serials:
                 await asyncio.sleep(1.5)
                 await self.ensure_adb_reverse(awake=awake, webcam_active=False)
-            if awake and self._hud_serial:
+            if awake and self._hud_serial and not self.cfg.get("auto_launch_on_connect", True):
                 orbis_comp = str(self.cfg.get("orbis_android_component", ""))
                 await self._launch_android_component(orbis_comp, serial=self._hud_serial, mode="hud")
 
@@ -654,7 +950,7 @@ class OrbisBridge:
             for ser in targets:
                 if webcam_active and ser == self._hud_serial:
                     continue
-                await run_cmd(*self._adb_cmd(ser, "shell", "input", "keyevent", "223"), timeout=2.5)
+                await self._run_adb("shell", "input", "keyevent", "223", serial=ser, timeout=2.5)
         else:
             LOG.info("Mac awake/unlocked -> waking connected Android screens (keyevent 224)")
             self._reversed_serials.clear()
@@ -663,7 +959,7 @@ class OrbisBridge:
             for ser in targets:
                 if webcam_active and ser == self._hud_serial:
                     continue
-                await run_cmd(*self._adb_cmd(ser, "shell", "input", "keyevent", "224"), timeout=2.5)
+                await self._run_adb("shell", "input", "keyevent", "224", serial=ser, timeout=2.5)
                 mode = "deck" if ser == self._deck_serial else "hud"
                 await self._launch_android_component(orbis_comp, serial=ser, mode=mode)
 
@@ -699,6 +995,49 @@ class OrbisBridge:
         if adb_allowed:
             await self.ensure_adb_reverse(awake=awake, webcam_active=webcam_active)
             await self.sync_phone_screen(awake=awake, webcam_active=webcam_active)
+
+        # Failsafe: self-heal orphaned USB AOA or stuck ADB transport while webcam app is closed
+        aoa_root_handoff = bool(self.cfg.get("webcam_aoa_root_handoff", False))
+        if not webcam_active and not webcam_uses_adb and not self._hud_serial:
+            now_m = time.monotonic()
+            if aoa_root_handoff and now_m - self._last_orphan_aoa_check >= 15.0:
+                self._last_orphan_aoa_check = now_m
+                aoa_devs = await asyncio.to_thread(find_aoa_devices)
+                target_ser = self._last_known_hud_serial
+                matching = [
+                    d for d in aoa_devs if not target_ser or not d.get("serial") or d.get("serial") == target_ser
+                ]
+                if matching:
+                    LOG.warning(
+                        "Detected orphaned USB AOA device while %s is closed -> resetting to restore ADB",
+                        webcam_proc,
+                    )
+                    await self._reset_aoa_and_restore(awake=awake)
+            if (
+                not self._hud_serial
+                and not self._has_any_adb_entry
+                and now_m - self._last_adb_heal_check >= 15.0
+            ):
+                self._last_adb_heal_check = now_m
+                if await asyncio.to_thread(has_usb_adb_interface):
+                    LOG.warning(
+                        "USB ADB interface attached but adb devices empty -> restarting adb server"
+                    )
+                    await self._restart_adb_server()
+                    await self.ensure_adb_reverse(awake=awake, webcam_active=False)
+                    if (
+                        not self._hud_serial
+                        and not self._has_any_adb_entry
+                        and await asyncio.to_thread(has_usb_adb_interface)
+                    ):
+                        LOG.warning(
+                            "USB ADB interface still wedged -> re-enumerating ADB device"
+                        )
+                        await asyncio.to_thread(
+                            reset_usb_adb_device, self._last_known_hud_serial
+                        )
+                        await asyncio.sleep(2.0)
+                        await self.ensure_adb_reverse(awake=awake, webcam_active=False)
 
         phone = self.telemetry.phone_state
         if adb_allowed and self.cfg.get("read_phone_battery", True) and self._hud_serial:

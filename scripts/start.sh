@@ -27,7 +27,11 @@ if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
 fi
 
 ADB_BIN="adb"
-if [[ -x "/Applications/IriunWebcam.app/Contents/MacOS/adb" ]]; then
+if command -v adb >/dev/null 2>&1; then
+  ADB_BIN="$(command -v adb)"
+elif [[ -x "/opt/homebrew/bin/adb" ]]; then
+  ADB_BIN="/opt/homebrew/bin/adb"
+elif [[ -x "/Applications/IriunWebcam.app/Contents/MacOS/adb" ]]; then
   ADB_BIN="/Applications/IriunWebcam.app/Contents/MacOS/adb"
 fi
 
@@ -79,7 +83,7 @@ if $DAEMON; then
   sleep 1
   if kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
     echo "Orbis bridge started in background (PID $(cat "$PID_FILE"), log: $LOG_FILE)."
-    $OPEN_ON_PHONE && open_phone_ui
+    if $OPEN_ON_PHONE; then open_phone_ui; fi
   else
     echo "Failed to start Orbis bridge. Check $LOG_FILE." >&2
     rm -f "$PID_FILE"
