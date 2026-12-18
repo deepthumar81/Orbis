@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.hardware.Sensor;
@@ -11,6 +12,7 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -474,6 +476,43 @@ public class MainActivity extends Activity implements SensorEventListener {
         @JavascriptInterface
         public String getDeviceModel() {
             return Build.MODEL != null ? Build.MODEL : "Android";
+        }
+
+        @JavascriptInterface
+        public int getLocalBatteryPct() {
+            Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (bat == null) {
+                return -1;
+            }
+            int level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+            if (level < 0 || scale <= 0) {
+                return -1;
+            }
+            return Math.round(level * 100f / scale);
+        }
+
+        @JavascriptInterface
+        public boolean isLocalCharging() {
+            Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (bat == null) {
+                return false;
+            }
+            int status = bat.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            int plugged = bat.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            return status == BatteryManager.BATTERY_STATUS_CHARGING
+                    || status == BatteryManager.BATTERY_STATUS_FULL
+                    || plugged > 0;
+        }
+
+        @JavascriptInterface
+        public float getLocalBatteryTempC() {
+            Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (bat == null) {
+                return -1f;
+            }
+            int tenths = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+            return tenths >= 0 ? tenths / 10.0f : -1f;
         }
     }
 }

@@ -17,6 +17,7 @@
   let isDeckMode = false;
   let clientTier = "wired";
   let canControlMonitor = true;
+  let canTrackpad = false;
   let currentPageIdx = 0;
 
   // Shared Pomodoro state
@@ -147,33 +148,39 @@
     }
 
     const camoEl = document.getElementById("camo-status");
-    if (mac.webcam_active || mac.camo_active) {
-      camoEl.textContent = "CAM ACTIVE";
-      camoEl.className = "text-ok";
-    } else {
-      camoEl.textContent = "CAM READY";
-      camoEl.className = "";
+    if (!isDeckMode && camoEl) {
+      if (mac.webcam_active || mac.camo_active) {
+        camoEl.textContent = "CAM ACTIVE";
+        camoEl.className = "text-ok hud-only";
+      } else {
+        camoEl.textContent = "CAM READY";
+        camoEl.className = "hud-only";
+      }
     }
 
     const phoneEl = document.getElementById("phone-status");
     const focusBatEl = document.getElementById("focus-bat");
     const batDot = document.getElementById("bat-dot");
-    if (phone.connected && phone.capacity != null) {
-      const curr = phone.current_ma != null ? ` · ${phone.current_ma} mA` : "";
-      const temp = phone.temp_c != null ? ` · ${phone.temp_c}°C` : "";
-      const compactFooter = isDeckMode || window.innerWidth <= 780;
-      const summary = compactFooter
-        ? `BAT ${phone.capacity}% ${phone.mode}`
-        : `BAT ${phone.capacity}% ${phone.mode}${curr}${temp}`;
-      phoneEl.textContent = summary;
-      if (focusBatEl) focusBatEl.textContent = `${phone.capacity}% ${phone.mode}${curr}${temp}`;
-      const isWarm = phone.temp_c != null && phone.temp_c >= 38.0;
-      batDot.classList.toggle("dot-warn", isWarm);
-      batDot.classList.toggle("dot-ok", !isWarm);
-      phoneEl.classList.toggle("text-warn", isWarm);
-    } else {
-      phoneEl.textContent = "BAT --%";
-      if (focusBatEl) focusBatEl.textContent = "--";
+    if (!isDeckMode) {
+      const hudPhone = data.hud_device || data.phone || {};
+      if (hudPhone.connected && hudPhone.capacity != null) {
+        const curr = hudPhone.current_ma != null ? ` · ${hudPhone.current_ma} mA` : "";
+        const temp = hudPhone.temp_c != null ? ` · ${hudPhone.temp_c}°C` : "";
+        const summary = `BAT ${hudPhone.capacity}% ${hudPhone.mode}${curr}${temp}`;
+        if (phoneEl) {
+          phoneEl.textContent = summary;
+          const isWarm = hudPhone.temp_c != null && hudPhone.temp_c >= 38.0;
+          phoneEl.classList.toggle("text-warn", isWarm);
+          if (batDot) {
+            batDot.classList.toggle("dot-warn", isWarm);
+            batDot.classList.toggle("dot-ok", !isWarm);
+          }
+        }
+        if (focusBatEl) focusBatEl.textContent = `${hudPhone.capacity}% ${hudPhone.mode}${curr}${temp}`;
+      } else {
+        if (phoneEl) phoneEl.textContent = "BAT --%";
+        if (focusBatEl) focusBatEl.textContent = "--";
+      }
     }
 
     if (clientTier === "lan" && typeof mac.awake === "boolean") {
@@ -182,11 +189,11 @@
       }
     }
 
-    if (canControlMonitor) {
+    if (canControlMonitor && !isDeckMode) {
       applyMonitorState(data.monitor);
     }
     if (isDeckMode) {
-      updateDeckBatteryHint();
+      updateLocalDeckBattery();
     }
   }
 
@@ -213,33 +220,71 @@
     });
   }
 
-  function updateDeckBatteryHint() {
+  function renderDeckBatteryState(pct, charging) {
+    const phoneEl = document.getElementById("phone-status");
+    const batDot = document.getElementById("bat-dot");
     const hint = document.getElementById("deck-bat-hint");
-    if (!hint || !navigator.getBattery) return;
-    navigator.getBattery().then((bat) => {
-      const pct = Math.round(bat.level * 100);
-      if (bat.charging && pct >= 70) {
+    if (pct == null || pct < 0) {
+      if (phoneEl) phoneEl.textContent = "DECK BAT --%";
+      return;
+    }
+    const chgTag = charging ? " CHG" : "";
+    if (phoneEl) {
+      phoneEl.textContent = `DECK ${pct}%${chgTag}`;
+    }
+    const warn = (charging && pct >= 80) || (!charging && pct <= 30);
+    if (phoneEl) phoneEl.classList.toggle("text-warn", warn);
+    if (batDot) {
+      batDot.classList.toggle("dot-warn", warn);
+      batDot.classList.toggle("dot-ok", !warn);
+    }
+    if (hint) {
+      if (charging && pct >= 75) {
         hint.textContent = `DECK BATTERY ${pct}% — UNPLUG TO PROTECT CELL`;
         hint.classList.remove("hidden");
-      } else if (!bat.charging && pct <= 35) {
+      } else if (!charging && pct <= 30) {
         hint.textContent = `DECK BATTERY ${pct}% — PLUG IN TO CHARGE`;
         hint.classList.remove("hidden");
       } else {
         hint.classList.add("hidden");
       }
-    }).catch(() => {});
+    }
+  }
+
+  function updateLocalDeckBattery() {
+    if (!isDeckMode) return;
+    if (window.OrbisNative && typeof window.OrbisNative.getLocalBatteryPct === "function") {
+      try {
+        const pct = window.OrbisNative.getLocalBatteryPct();
+        const charging = typeof window.OrbisNative.isLocalCharging === "function"
+          ? Boolean(window.OrbisNative.isLocalCharging())
+          : false;
+        if (pct >= 0) {
+          renderDeckBatteryState(pct, charging);
+          return;
+        }
+      } catch (_) {}
+    }
+    if (navigator.getBattery) {
+      navigator.getBattery().then((bat) => {
+        renderDeckBatteryState(Math.round(bat.level * 100), Boolean(bat.charging));
+      }).catch(() => {});
+    }
   }
 
   function handleActionAck(ack) {
     if (!ack) return;
     const action = String(ack.action || "");
-    const label = action.replace(/^monitor_/, "").replace(/^deck:/, "").toUpperCase();
+    const label = action.replace(/^monitor_/, "").replace(/^deck:/, "").replace(/^trackpad:/, "").toUpperCase();
     const detail = ack.detail === "rate_limited" ? "RATE LIMITED" : (ack.detail || label);
     const msg = ack.ok ? `OK · ${detail}` : `ERR · ${detail}`;
 
     if (action.startsWith("monitor_")) {
       const monAck = document.getElementById("mon-ack");
       if (monAck) monAck.textContent = msg;
+    } else if (action.startsWith("trackpad:")) {
+      const padStatus = document.getElementById("pad-status");
+      if (padStatus) padStatus.textContent = ack.ok ? label.replace(/_/g, " ") : `ERR · ${detail}`;
     } else if (action === "sleep_display") {
       const focusAck = document.getElementById("focus-ack");
       if (focusAck) focusAck.textContent = msg;
@@ -471,11 +516,16 @@
   function applyCapabilities(msg) {
     clientTier = msg.tier || "wired";
     canControlMonitor = Boolean(msg.capabilities && msg.capabilities.monitor_ddc);
+    canTrackpad = Boolean(msg.capabilities && msg.capabilities.trackpad);
     setWsStatus(clientTier === "lan" ? "WIFI LIVE" : "USB LIVE", true);
 
     const monPage = document.querySelector(".page-monitor");
     if (monPage) {
       monPage.classList.toggle("hidden", isDeckMode || !canControlMonitor);
+    }
+    const padPage = document.querySelector(".page-trackpad");
+    if (padPage) {
+      padPage.classList.toggle("hidden", !isDeckMode || !canTrackpad);
     }
     if (!canControlMonitor) {
       document.querySelectorAll('[data-action^="monitor_"], [data-action="sleep_display"]').forEach((btn) => {
@@ -521,7 +571,8 @@
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const token = new URLSearchParams(location.search).get("token");
-    const wsQuery = token ? `?token=${encodeURIComponent(token)}` : "";
+    const roleParam = `role=${isDeckMode ? "deck" : "hud"}`;
+    const wsQuery = token ? `?token=${encodeURIComponent(token)}&${roleParam}` : `?${roleParam}`;
     const url = `${proto}//${location.host}/ws${wsQuery}`;
     setWsStatus(token || clientTier === "lan" ? "WIFI SYNC..." : "USB SYNC...", false);
 
@@ -558,6 +609,222 @@
     }
   }
 
+  function initTrackpad() {
+    const surface = document.getElementById("trackpad-surface");
+    const statusEl = document.getElementById("pad-status");
+    const sensBtn = document.getElementById("pad-sens-btn");
+    const scrollDirBtn = document.getElementById("pad-scroll-dir-btn");
+    const dragBtn = document.getElementById("pad-drag-btn");
+    if (!surface) return;
+
+    const sensLevels = [1.0, 1.5, 2.2];
+    let sensIdx = 1;
+    let naturalScroll = true;
+    let dragLocked = false;
+
+    let touchMode = "none"; // "move" | "scroll"
+    let maxFingers = 0;
+    let startTime = 0;
+    let totalTravel = 0;
+    let lastX = 0;
+    let lastY = 0;
+    let lastMidX = 0;
+    let lastMidY = 0;
+    let lastTapTime = 0;
+
+    let pendingMoveDx = 0;
+    let pendingMoveDy = 0;
+    let pendingScrollDx = 0;
+    let pendingScrollDy = 0;
+    let rafScheduled = false;
+
+    function sendPad(payload) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+      }
+    }
+
+    function setDragUI(locked) {
+      dragLocked = locked;
+      surface.classList.toggle("dragging", locked);
+      if (dragBtn) {
+        dragBtn.classList.toggle("armed", locked);
+        dragBtn.textContent = locked ? "DRAG ON" : "DRAG LOCK";
+      }
+      if (statusEl) statusEl.textContent = locked ? "DRAG LOCKED" : "READY";
+    }
+
+    function flushMotion() {
+      rafScheduled = false;
+      if (Math.abs(pendingMoveDx) >= 0.3 || Math.abs(pendingMoveDy) >= 0.3) {
+        const dx = Math.round(pendingMoveDx * 10) / 10;
+        const dy = Math.round(pendingMoveDy * 10) / 10;
+        pendingMoveDx = 0;
+        pendingMoveDy = 0;
+        sendPad({ type: "trackpad", op: "move", dx: dx, dy: dy });
+      }
+      if (Math.abs(pendingScrollDx) >= 0.4 || Math.abs(pendingScrollDy) >= 0.4) {
+        const sdx = Math.round(pendingScrollDx);
+        const sdy = Math.round(pendingScrollDy);
+        pendingScrollDx = 0;
+        pendingScrollDy = 0;
+        if (sdx !== 0 || sdy !== 0) {
+          sendPad({ type: "trackpad", op: "scroll", dx: sdx, dy: sdy });
+        }
+      }
+    }
+
+    function scheduleFlush() {
+      if (!rafScheduled) {
+        rafScheduled = true;
+        window.requestAnimationFrame(flushMotion);
+      }
+    }
+
+    function midpoint(t1, t2) {
+      return { x: (t1.clientX + t2.clientX) / 2, y: (t1.clientY + t2.clientY) / 2 };
+    }
+
+    surface.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      surface.classList.add("active");
+      const count = e.touches.length;
+      if (count > maxFingers) maxFingers = count;
+
+      if (count === 1 && touchMode === "none") {
+        touchMode = "move";
+        startTime = Date.now();
+        totalTravel = 0;
+        lastX = e.touches[0].clientX;
+        lastY = e.touches[0].clientY;
+      } else if (count >= 2) {
+        if (touchMode === "none") {
+          startTime = Date.now();
+          totalTravel = 0;
+        }
+        touchMode = "scroll";
+        const m = midpoint(e.touches[0], e.touches[1]);
+        lastMidX = m.x;
+        lastMidY = m.y;
+      }
+    }, { passive: false });
+
+    surface.addEventListener("touchmove", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const count = e.touches.length;
+      if (count === 1 && touchMode === "move") {
+        const tx = e.touches[0].clientX;
+        const ty = e.touches[0].clientY;
+        const rawDx = tx - lastX;
+        const rawDy = ty - lastY;
+        lastX = tx;
+        lastY = ty;
+        totalTravel += Math.hypot(rawDx, rawDy);
+        const gain = sensLevels[sensIdx];
+        pendingMoveDx += rawDx * gain;
+        pendingMoveDy += rawDy * gain;
+        scheduleFlush();
+      } else if (count >= 2) {
+        touchMode = "scroll";
+        const m = midpoint(e.touches[0], e.touches[1]);
+        const rawDx = m.x - lastMidX;
+        const rawDy = m.y - lastMidY;
+        lastMidX = m.x;
+        lastMidY = m.y;
+        totalTravel += Math.hypot(rawDx, rawDy);
+        const dir = naturalScroll ? 1 : -1;
+        pendingScrollDx += rawDx * dir * 1.4;
+        pendingScrollDy += rawDy * dir * 1.4;
+        scheduleFlush();
+      }
+    }, { passive: false });
+
+    surface.addEventListener("touchend", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.touches.length > 0) {
+        if (e.touches.length === 1) {
+          lastX = e.touches[0].clientX;
+          lastY = e.touches[0].clientY;
+        }
+        return;
+      }
+      surface.classList.remove("active");
+      flushMotion();
+      const dt = Date.now() - startTime;
+      if (maxFingers >= 2 && dt < 260 && totalTravel < 14) {
+        sendPad({ type: "trackpad", op: "right_click" });
+      } else if (maxFingers === 1 && dt < 220 && totalTravel < 10) {
+        const now = Date.now();
+        if (dragLocked) {
+          sendPad({ type: "trackpad", op: "drag_end" });
+          setDragUI(false);
+          lastTapTime = 0;
+        } else if (now - lastTapTime < 280) {
+          sendPad({ type: "trackpad", op: "double_click" });
+          lastTapTime = 0;
+        } else {
+          sendPad({ type: "trackpad", op: "click" });
+          lastTapTime = now;
+        }
+      }
+      touchMode = "none";
+      maxFingers = 0;
+    }, { passive: false });
+
+    surface.addEventListener("touchcancel", () => {
+      surface.classList.remove("active");
+      touchMode = "none";
+      maxFingers = 0;
+      pendingMoveDx = 0;
+      pendingMoveDy = 0;
+      pendingScrollDx = 0;
+      pendingScrollDy = 0;
+    });
+
+    if (sensBtn) {
+      sensBtn.addEventListener("click", () => {
+        sensIdx = (sensIdx + 1) % sensLevels.length;
+        sensBtn.textContent = `${sensLevels[sensIdx].toFixed(1)}X`;
+      });
+    }
+
+    if (scrollDirBtn) {
+      scrollDirBtn.addEventListener("click", () => {
+        naturalScroll = !naturalScroll;
+        scrollDirBtn.textContent = naturalScroll ? "NATURAL" : "CLASSIC";
+        scrollDirBtn.classList.toggle("active", !naturalScroll);
+      });
+    }
+
+    document.querySelectorAll("[data-pad-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.padBtn;
+        btn.classList.add("flash");
+        setTimeout(() => btn.classList.remove("flash"), 160);
+        if (mode === "click") {
+          sendPad({ type: "trackpad", op: "click" });
+        } else if (mode === "right_click") {
+          sendPad({ type: "trackpad", op: "right_click" });
+        } else if (mode === "drag_toggle") {
+          if (dragLocked) {
+            sendPad({ type: "trackpad", op: "drag_end" });
+            setDragUI(false);
+          } else {
+            sendPad({ type: "trackpad", op: "drag_start" });
+            setDragUI(true);
+          }
+        } else if (mode === "scroll_up") {
+          sendPad({ type: "trackpad", op: "scroll", dx: 0, dy: 48 });
+        } else if (mode === "scroll_down") {
+          sendPad({ type: "trackpad", op: "scroll", dx: 0, dy: -48 });
+        }
+      });
+    });
+  }
+
   function initModeAndButtons() {
     const params = new URLSearchParams(location.search);
     isDeckMode = params.get("mode") === "deck";
@@ -573,7 +840,7 @@
       }
     }
 
-    document.querySelectorAll(".page-deck, .page-shortcuts").forEach((el) => {
+    document.querySelectorAll(".page-deck, .page-shortcuts, .page-trackpad").forEach((el) => {
       el.classList.toggle("hidden", !isDeckMode);
     });
     document.querySelectorAll(".page-monitor, .page-focus").forEach((el) => {
@@ -588,7 +855,7 @@
     document.querySelectorAll(".ctrl-btn[data-action]").forEach(bindActionButton);
     rebuildPagerNav();
     if (isDeckMode) {
-      updateDeckBatteryHint();
+      updateLocalDeckBattery();
     }
   }
 
@@ -599,10 +866,12 @@
     initModeAndButtons();
     initPager();
     initPomodoro();
+    initTrackpad();
     updateClock();
     updateNativeSensorStatus();
     setInterval(updateClock, 1000);
     setInterval(updateNativeSensorStatus, 2500);
+    setInterval(updateLocalDeckBattery, 10000);
     connectWS();
   });
 })();

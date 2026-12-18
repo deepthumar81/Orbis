@@ -6,6 +6,7 @@
   "lan_port": 8766,
   "lan_token": "",
   "lan_private_only": true,
+  "trackpad_enabled": true,
   "lan_allowed_actions": [
     "media_play_pause",
     "media_next",

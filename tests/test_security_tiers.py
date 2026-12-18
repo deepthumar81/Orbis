@@ -188,7 +188,14 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                 local_config_path=local_cfg,
                 local_deck_path=Path(td) / "deck.local.json",
             )
-            bridge.latest_payload = {"type": "telemetry", "ts": 1, "mac": {"awake": True}}
+            bridge.latest_payload = {
+                "type": "telemetry",
+                "ts": 1,
+                "mac": {"awake": True, "cpu_pct": 12.0, "webcam_active": True},
+                "phone": {"connected": True, "capacity": 63, "mode": "BYPASS"},
+                "monitor": {"available": True, "brightness": 50},
+                "media": {"state": "standby"},
+            }
 
             srv_wired = await asyncio.start_server(
                 lambda r, w: bridge.handle_client(r, w, tier="wired"), "127.0.0.1", 0
@@ -227,7 +234,13 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("orbis_token=test-secret-token-123456", cookie_hdr)
                 self.assertIn("HttpOnly", cookie_hdr)
                 self.assertIn("SameSite=Strict", cookie_hdr)
-                self.assertEqual(json.loads(body_ok)["type"], "telemetry")
+                lan_snap = json.loads(body_ok)
+                self.assertEqual(lan_snap["type"], "telemetry")
+                self.assertEqual(lan_snap["role"], "deck")
+                self.assertNotIn("phone", lan_snap)
+                self.assertNotIn("hud_device", lan_snap)
+                self.assertNotIn("monitor", lan_snap)
+                self.assertNotIn("webcam_active", lan_snap["mac"])
 
                 # Subsequent request using ONLY Cookie succeeds
                 st_ck, _, _ = await _http_raw(
@@ -271,13 +284,18 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                     hello = json.loads(await _ws_read_server_text(reader))
                     self.assertEqual(hello["type"], "hello")
                     self.assertEqual(hello["tier"], "lan")
+                    self.assertEqual(hello["role"], "deck")
                     self.assertFalse(hello["capabilities"]["monitor_ddc"])
+                    self.assertTrue(hello["capabilities"]["trackpad"])
 
                     deck_msg = json.loads(await _ws_read_server_text(reader))
                     self.assertEqual(deck_msg["type"], "deck_update")
 
                     telem = json.loads(await _ws_read_server_text(reader))
                     self.assertEqual(telem["type"], "telemetry")
+                    self.assertEqual(telem["role"], "deck")
+                    self.assertNotIn("phone", telem)
+                    self.assertNotIn("monitor", telem)
 
                     writer.write(
                         _ws_encode_client_text(
@@ -389,6 +407,73 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                     ok_act, _ = await bridge.execute_action("deck:app_term", tier="lan")
                     self.assertTrue(ok_act)
                     m_cmd.assert_awaited_once_with("open", "-a", "Terminal", timeout=2.5)
+
+                # Wired HUD /api/status keeps hud_device, monitor, and webcam_active
+                st_hud_http, _, body_hud_http = await _http_raw(p_wired, "/api/status")
+                self.assertEqual(st_hud_http, 200)
+                # Verify trackpad dispatch & auto drag_end on LAN disconnect + rejection on HUD
+                bridge.trackpad.handle_event = mock.Mock(return_value=(True, "drag_start"))  # type: ignore[method-assign]
+                bridge.trackpad.drag_end = mock.Mock(return_value=(True, "drag_end"))  # type: ignore[method-assign]
+
+                ws_key_d = base64.b64encode(b"1122334455667788").decode("ascii")
+                r_d, w_d = await asyncio.open_connection("127.0.0.1", p_lan)
+                try:
+                    w_d.write(
+                        (
+                            f"GET /ws?token=deck-test-token-123456 HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{p_lan}\r\nUpgrade: websocket\r\n"
+                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {ws_key_d}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    await w_d.drain()
+                    await asyncio.wait_for(r_d.readuntil(b"\r\n\r\n"), timeout=3.0)
+                    await _ws_read_server_text(r_d)  # hello
+                    await _ws_read_server_text(r_d)  # deck_update
+                    w_d.write(
+                        _ws_encode_client_text(json.dumps({"type": "trackpad", "op": "drag_start"}))
+                    )
+                    await w_d.drain()
+                    ack_tp = json.loads(await _ws_read_server_text(r_d))
+                    self.assertTrue(ack_tp["ok"])
+                    self.assertEqual(ack_tp["action"], "trackpad:drag_start")
+                finally:
+                    w_d.close()
+                    try:
+                        await w_d.wait_closed()
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.05)
+                bridge.trackpad.drag_end.assert_called_once()
+
+                # Wired HUD rejects trackpad events
+                ws_key_h = base64.b64encode(b"8877665544332211").decode("ascii")
+                r_h, w_h = await asyncio.open_connection("127.0.0.1", p_wired)
+                try:
+                    w_h.write(
+                        (
+                            f"GET /ws?role=hud HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{p_wired}\r\nUpgrade: websocket\r\n"
+                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {ws_key_h}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    await w_h.drain()
+                    await asyncio.wait_for(r_h.readuntil(b"\r\n\r\n"), timeout=3.0)
+                    hello_h = json.loads(await _ws_read_server_text(r_h))
+                    self.assertEqual(hello_h["role"], "hud")
+                    self.assertFalse(hello_h["capabilities"]["trackpad"])
+                    w_h.write(
+                        _ws_encode_client_text(json.dumps({"type": "trackpad", "op": "click"}))
+                    )
+                    await w_h.drain()
+                    ack_h = json.loads(await _ws_read_server_text(r_h))
+                    self.assertFalse(ack_h["ok"])
+                    self.assertEqual(ack_h["detail"], "trackpad_forbidden")
+                finally:
+                    w_h.close()
+                    try:
+                        await w_h.wait_closed()
+                    except Exception:
+                        pass
             finally:
                 srv_wired.close()
                 srv_lan.close()

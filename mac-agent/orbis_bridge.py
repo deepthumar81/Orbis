@@ -50,6 +50,7 @@ from ddc_controller import (
     VCP_BRIGHTNESS,
     VCP_CONTRAST,
 )
+from mac_hid import MacTrackpad, send_media_key
 try:
     from usb_aoa_reset import (
         find_aoa_devices,
@@ -561,10 +562,12 @@ class WSClient:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         tier: str = "wired",
+        role: str = "hud",
     ) -> None:
         self.reader = reader
         self.writer = writer
         self.tier = tier
+        self.role = role
         self.closed = False
 
     async def send_text(self, text: str) -> None:
@@ -701,6 +704,8 @@ class OrbisBridge:
         self.monitor_state: Dict[str, Any] = {"available": False}
         self.clients: Set[WSClient] = set()
         self.latest_payload: Dict[str, Any] = {}
+        self.trackpad = MacTrackpad()
+        self._trackpad_drag_owner: Optional[WSClient] = None
         self._last_awake: Optional[bool] = None
         self._last_webcam_active: Optional[bool] = None
         self._connected_serials: List[str] = []
@@ -1253,6 +1258,38 @@ exit 0
         return snap
 
     @staticmethod
+    def _snapshot_for_role(snap: Dict[str, Any], role: str) -> Dict[str, Any]:
+        if not snap:
+            return {"status": "starting"}
+        mac = snap.get("mac") or {}
+        if role == "deck":
+            return {
+                "type": "telemetry",
+                "ts": snap.get("ts"),
+                "role": "deck",
+                "mac": {
+                    "awake": mac.get("awake"),
+                    "cpu_pct": mac.get("cpu_pct"),
+                    "load_avg": mac.get("load_avg"),
+                    "ram": mac.get("ram"),
+                    "net": mac.get("net"),
+                    "active_app": mac.get("active_app"),
+                },
+                "media": dict(snap.get("media") or {}),
+            }
+        phone = dict(snap.get("phone") or {})
+        return {
+            "type": "telemetry",
+            "ts": snap.get("ts"),
+            "role": "hud",
+            "mac": dict(mac),
+            "media": dict(snap.get("media") or {}),
+            "hud_device": phone,
+            "phone": phone,
+            "monitor": dict(snap.get("monitor") or {}),
+        }
+
+    @staticmethod
     def _is_hard_blocked_on_lan(action: str) -> bool:
         if action in LAN_HARD_BLOCKED_ACTIONS:
             return True
@@ -1361,7 +1398,12 @@ exit 0
                 rc, _, err = await run_cmd(
                     self.telemetry._nowplaying_cli, cmd_map[action], timeout=1.5
                 )
-                return rc == 0, err.strip() or "ok"
+                if rc == 0:
+                    return True, err.strip() or "ok"
+
+            ok_hid, detail_hid = await asyncio.to_thread(send_media_key, action)
+            if ok_hid:
+                return True, detail_hid
 
             as_map = {
                 "media_play_pause": "playpause",
@@ -1378,7 +1420,7 @@ exit 0
                         timeout=1.5,
                     )
                     return rc == 0, err.strip() or app_name
-            return False, "no_running_media_app"
+            return False, detail_hid or "no_running_media_app"
 
         if action == "volume_up":
             rc, _, err = await run_cmd(
@@ -1486,9 +1528,25 @@ exit 0
             await client.close()
 
     async def _broadcast_latest(self) -> None:
-        if not self.latest_payload:
+        if not self.latest_payload or not self.clients:
             return
-        await self._broadcast_json(self.latest_payload)
+        cache: Dict[str, str] = {}
+        stale = []
+        for client in list(self.clients):
+            msg = cache.get(client.role)
+            if msg is None:
+                msg = json.dumps(
+                    self._snapshot_for_role(self.latest_payload, client.role),
+                    separators=(",", ":"),
+                )
+                cache[client.role] = msg
+            try:
+                await client.send_text(msg)
+            except Exception:
+                stale.append(client)
+        for client in stale:
+            self.clients.discard(client)
+            await client.close()
 
     async def broadcast_loop(self) -> None:
         interval = max(1.0, float(self.cfg.get("poll_interval_sec", 2.0)))
@@ -1496,9 +1554,16 @@ exit 0
             try:
                 snap = await self.collect_snapshot()
                 if self.clients:
-                    msg = json.dumps(snap, separators=(",", ":"))
+                    cache: Dict[str, str] = {}
                     stale = []
                     for client in list(self.clients):
+                        msg = cache.get(client.role)
+                        if msg is None:
+                            msg = json.dumps(
+                                self._snapshot_for_role(snap, client.role),
+                                separators=(",", ":"),
+                            )
+                            cache[client.role] = msg
                         try:
                             await client.send_text(msg)
                         except Exception:
@@ -1561,13 +1626,16 @@ exit 0
                     f"Set-Cookie: orbis_token={self.lan_token}; HttpOnly; SameSite=Strict; Path=/"
                 ]
 
+        qs = parse_qs(query_str, keep_blank_values=False) if query_str else {}
+        client_role = "deck" if tier == "lan" else ("deck" if qs.get("role") == ["deck"] else "hud")
+
         if (
             path == "/ws"
             and headers.get("upgrade", "").lower() == "websocket"
             and "sec-websocket-key" in headers
         ):
             await self._handle_websocket(
-                headers["sec-websocket-key"], reader, writer, tier=tier
+                headers["sec-websocket-key"], reader, writer, tier=tier, role=client_role
             )
             return
 
@@ -1663,7 +1731,9 @@ exit 0
             return
 
         if path == "/api/status":
-            body = json.dumps(self.latest_payload or {"status": "starting"}).encode("utf-8")
+            body = json.dumps(
+                self._snapshot_for_role(self.latest_payload, client_role)
+            ).encode("utf-8")
             await self._send_http(
                 writer, 200, "application/json", body, extra_headers=extra_headers
             )
@@ -1677,6 +1747,7 @@ exit 0
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         tier: str = "wired",
+        role: str = "hud",
     ) -> None:
         accept = base64.b64encode(
             hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
@@ -1690,26 +1761,38 @@ exit 0
         writer.write(resp.encode("ascii"))
         await writer.drain()
 
-        client = WSClient(reader, writer, tier=tier)
+        client = WSClient(reader, writer, tier=tier, role=role)
         self.clients.add(client)
-        LOG.info("WebSocket client connected [%s] (total=%d)", tier, len(self.clients))
+        LOG.info(
+            "WebSocket client connected [%s/%s] (total=%d)", tier, role, len(self.clients)
+        )
 
         try:
             hello = {
                 "type": "hello",
                 "tier": tier,
+                "role": role,
                 "capabilities": {
-                    "monitor_ddc": tier == "wired",
+                    "monitor_ddc": tier == "wired" and role == "hud",
                     "deck_actions": True,
+                    "trackpad": bool(self.cfg.get("trackpad_enabled", True))
+                    and role == "deck",
                 },
             }
             await client.send_text(json.dumps(hello, separators=(",", ":")))
-            await client.send_text(
-                json.dumps({"type": "deck_update", "deck": self.deck_config}, separators=(",", ":"))
-            )
+            if role == "deck":
+                await client.send_text(
+                    json.dumps(
+                        {"type": "deck_update", "deck": self.deck_config},
+                        separators=(",", ":"),
+                    )
+                )
             if self.latest_payload:
                 await client.send_text(
-                    json.dumps(self.latest_payload, separators=(",", ":"))
+                    json.dumps(
+                        self._snapshot_for_role(self.latest_payload, role),
+                        separators=(",", ":"),
+                    )
                 )
             while not self._stop_event.is_set():
                 text = await client.read_message()
@@ -1719,7 +1802,10 @@ exit 0
                     req = json.loads(text)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(req, dict) and req.get("type") == "action":
+                if not isinstance(req, dict):
+                    continue
+                req_type = req.get("type")
+                if req_type == "action":
                     action = str(req.get("action", ""))
                     ok, detail = await self.execute_action(action, tier=client.tier)
                     ack = {
@@ -1729,12 +1815,60 @@ exit 0
                         "detail": detail,
                     }
                     await client.send_text(json.dumps(ack, separators=(",", ":")))
+                elif req_type == "trackpad":
+                    if client.role != "deck" or not self.cfg.get("trackpad_enabled", True):
+                        await client.send_text(
+                            json.dumps(
+                                {
+                                    "type": "ack",
+                                    "action": "trackpad",
+                                    "ok": False,
+                                    "detail": "trackpad_forbidden",
+                                },
+                                separators=(",", ":"),
+                            )
+                        )
+                        continue
+                    op = str(req.get("op", "")).strip()
+                    ok_tp, detail_tp = await asyncio.to_thread(
+                        self.trackpad.handle_event, req
+                    )
+                    if op == "drag_start" and ok_tp:
+                        self._trackpad_drag_owner = client
+                    elif op == "drag_end" and self._trackpad_drag_owner is client:
+                        self._trackpad_drag_owner = None
+                    if (not ok_tp) or op in (
+                        "click",
+                        "double_click",
+                        "right_click",
+                        "drag_start",
+                        "drag_end",
+                    ):
+                        await client.send_text(
+                            json.dumps(
+                                {
+                                    "type": "ack",
+                                    "action": f"trackpad:{op}",
+                                    "ok": ok_tp,
+                                    "detail": detail_tp,
+                                },
+                                separators=(",", ":"),
+                            )
+                        )
         except (asyncio.IncompleteReadError, ConnectionError, ValueError):
             pass
         finally:
+            if self._trackpad_drag_owner is client:
+                self._trackpad_drag_owner = None
+                await asyncio.to_thread(self.trackpad.drag_end)
             self.clients.discard(client)
             await client.close()
-            LOG.info("WebSocket client disconnected [%s] (total=%d)", tier, len(self.clients))
+            LOG.info(
+                "WebSocket client disconnected [%s/%s] (total=%d)",
+                tier,
+                role,
+                len(self.clients),
+            )
 
     async def _serve_static(
         self,

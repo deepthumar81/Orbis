@@ -11,8 +11,8 @@
 <body>
   <div id="burnin-stage" class="stage">
     <div id="pager-track" class="pager-track" aria-label="Orbis Workspace Pages">
-      <!-- HUD / Telemetry Page (Page 0 in HUD mode, Page 2 in Deck mode) -->
-      <section class="page page-hud" data-page-key="hud" data-page-title="HUD" data-deck-title="TELEMETRY">
+      <!-- HUD / Telemetry Page (Page 0 in HUD mode, Page 3 in Deck mode) -->
+      <section class="page page-hud" data-page-key="hud" data-page-title="HUD" data-deck-title="STATS">
         <main id="layout-grid" class="grid">
           <section class="col col-primary">
             <header class="clock-block">
@@ -210,6 +210,32 @@
           </div>
         </div>
       </section>
+
+      <!-- Deck Page 2: Wireless Magic Trackpad (?mode=deck) -->
+      <section class="page page-trackpad hidden" data-page-key="trackpad" data-page-title="PAD">
+        <div class="pad-col">
+          <div class="deck-head">
+            <span class="deck-title">MAGIC TRACKPAD · WIRELESS</span>
+            <div class="pad-head-controls">
+              <span id="pad-status" class="deck-meta">READY</span>
+              <button id="pad-sens-btn" class="pad-chip-btn" type="button">1.5X</button>
+              <button id="pad-scroll-dir-btn" class="pad-chip-btn" type="button">NATURAL</button>
+            </div>
+          </div>
+
+          <div id="trackpad-surface" class="trackpad-surface" aria-label="Mac Touch Trackpad">
+            <span class="trackpad-hint">1F MOVE · TAP CLICK · 2F TAP RIGHT · 2F DRAG SCROLL</span>
+          </div>
+
+          <div class="pad-btn-row">
+            <button class="ctrl-btn ctrl-sm" data-pad-btn="click" type="button">LEFT</button>
+            <button class="ctrl-btn ctrl-sm" data-pad-btn="right_click" type="button">RIGHT</button>
+            <button id="pad-drag-btn" class="ctrl-btn ctrl-sm" data-pad-btn="drag_toggle" type="button">DRAG LOCK</button>
+            <button class="ctrl-btn ctrl-sm" data-pad-btn="scroll_up" type="button">SCR ↑</button>
+            <button class="ctrl-btn ctrl-sm" data-pad-btn="scroll_down" type="button">SCR ↓</button>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- Bottom Studio Instrument Footer with Page Dot Switcher -->
@@ -223,8 +249,8 @@
 
       <div class="status-right">
         <span id="lux-status">AUTO BRT</span>
-        <span class="sep">|</span>
-        <span id="camo-status">CAM READY</span>
+        <span id="camo-sep" class="sep hud-only">|</span>
+        <span id="camo-status" class="hud-only">CAM READY</span>
         <span class="sep">|</span>
         <span id="ws-status">CONNECTING</span>
       </div>
