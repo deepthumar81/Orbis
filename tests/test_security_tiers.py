@@ -144,6 +144,7 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                 cfg,
                 local_config_path=local_cfg,
                 local_deck_path=Path(td) / "deck.local.json",
+                local_theme_path=Path(td) / "ui_prefs.local.json",
             )
             self.assertTrue(len(bridge.lan_token) >= 24)
             self.assertEqual(os.stat(local_cfg).st_mode & 0o777, 0o600)
@@ -187,6 +188,7 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                 cfg,
                 local_config_path=local_cfg,
                 local_deck_path=Path(td) / "deck.local.json",
+                local_theme_path=Path(td) / "ui_prefs.local.json",
             )
             bridge.latest_payload = {
                 "type": "telemetry",
@@ -287,6 +289,8 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(hello["role"], "deck")
                     self.assertFalse(hello["capabilities"]["monitor_ddc"])
                     self.assertTrue(hello["capabilities"]["trackpad"])
+                    self.assertIn("theme", hello)
+                    self.assertEqual(hello["theme"]["clock_face"], "duo_perimeter")
 
                     deck_msg = json.loads(await _ws_read_server_text(reader))
                     self.assertEqual(deck_msg["type"], "deck_update")
@@ -334,8 +338,12 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg, local_cfg = _make_cfg(Path(td), lan_token="deck-test-token-123456")
             local_deck = Path(td) / "deck.local.json"
+            local_theme = Path(td) / "ui_prefs.local.json"
             bridge = ob.OrbisBridge(
-                cfg, local_config_path=local_cfg, local_deck_path=local_deck
+                cfg,
+                local_config_path=local_cfg,
+                local_deck_path=local_deck,
+                local_theme_path=local_theme,
             )
 
             # Invalid deck payloads rejected strictly
@@ -474,6 +482,47 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                         await w_h.wait_closed()
                     except Exception:
                         pass
+
+                # Theme config GET/POST & validation + Tier-1-only enforcement
+                st_t_get, _, body_t_get = await _http_raw(p_wired, "/api/theme")
+                self.assertEqual(st_t_get, 200)
+                self.assertEqual(json.loads(body_t_get)["burnin_mesh"], "chessboard")
+
+                st_t_lan, _, _ = await _http_raw(
+                    p_lan,
+                    "/api/theme?token=deck-test-token-123456",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=json.dumps({"clock_face": "neon_tube"}).encode("utf-8"),
+                )
+                self.assertEqual(st_t_lan, 403)
+
+                st_t_bad, _, _ = await _http_raw(
+                    p_wired,
+                    "/api/theme",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=json.dumps({"clock_face": "bogus_face"}).encode("utf-8"),
+                )
+                self.assertEqual(st_t_bad, 400)
+
+                st_t_ok, _, body_t_ok = await _http_raw(
+                    p_wired,
+                    "/api/theme",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=json.dumps(
+                        {
+                            "clock_face": "split_blocks",
+                            "palette": "lavender",
+                            "night_mode": "auto",
+                            "burnin_mesh": "chessboard",
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_t_ok, 200)
+                self.assertEqual(json.loads(body_t_ok)["theme"]["clock_face"], "split_blocks")
+                self.assertTrue(local_theme.is_file())
             finally:
                 srv_wired.close()
                 srv_lan.close()

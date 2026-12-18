@@ -4,6 +4,7 @@
 .env
 config.local.json
 deck.local.json
+ui_prefs.local.json
 
 # Python
 __pycache__/

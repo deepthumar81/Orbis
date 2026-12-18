@@ -1,4 +1,9 @@
-/* Orbis Client Runtime (v0.4) — Multi-Page Swipeable HUD + Two-Tier Configurable Deck + Pomodoro */
+/* Orbis Client Runtime (v0.6)
+ * - ES2018 compatible (safe for Android 9 WebView 79 + Android 12 WebView)
+ * - 7 StandBy-inspired HUD clock faces + Monday-first calendars
+ * - 6 color palettes + ambient-lux hysteresis Night Mode + Chessboard OLED protection
+ * - Strict hud vs deck telemetry separation + Alert-only Moto health pill + Wireless Trackpad
+ */
 
 (function () {
   const MONTHS = [
@@ -6,25 +11,63 @@
     "July", "August", "September", "October", "November", "December"
   ];
   const DAYS_SHORT = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+  const FACE_ORDER = [
+    "duo_perimeter",
+    "duo_telemetry",
+    "split_blocks",
+    "neon_tube",
+    "bold_digital",
+    "outline_ambient",
+    "analog_duo"
+  ];
+  const FACE_LABELS = {
+    duo_perimeter: "PERIMETER DUO",
+    duo_telemetry: "STUDIO TELEMETRY",
+    split_blocks: "4-COL SPLIT",
+    neon_tube: "NEON TUBE",
+    bold_digital: "BOLD DIGITAL",
+    outline_ambient: "OUTLINE AMBIENT",
+    analog_duo: "ANALOG DUO"
+  };
+
   const OFFLINE_SLEEP_MS = 20000;
   const HUD_IDLE_RETURN_MS = 20000;
+  const CHROME_HIDE_MS = 4000;
 
   let lastRenderedDayKey = "";
   let ws = null;
+  let wsConnected = false;
   let reconnectTimer = null;
   let offlineSleepTimer = null;
   let hudReturnTimer = null;
+  let chromeHideTimer = null;
+  let toastTimer = null;
+
   let isDeckMode = false;
   let clientTier = "wired";
   let canControlMonitor = true;
   let canTrackpad = false;
   let currentPageIdx = 0;
 
-  // Shared Pomodoro state
-  let pomoSecondsLeft = 25 * 60;
-  let pomoMode = "WORK";
-  let pomoRunning = false;
-  let pomoInterval = null;
+  let currentTheme = {
+    clock_face: "duo_perimeter",
+    duo_right: "calendar",
+    palette: "amber",
+    night_mode: "auto",
+    night_lux_threshold: 3.5,
+    burnin_mesh: "chessboard",
+    auto_hide_controls: true
+  };
+  let nightActive = false;
+  let lastHudFault = "";
+  let latestHudPhone = null;
+
+  let perimeterTicksBuilt = false;
+  let perimeterTicks = [];
+  let analogBuilt = false;
+  let analogHourHand = null;
+  let analogMinHand = null;
+  let analogSecHand = null;
 
   function pad2(n) {
     return String(n).padStart(2, "0");
@@ -37,16 +80,199 @@
     return `${Math.round(kbps)}K`;
   }
 
+  function setAllText(selector, text) {
+    document.querySelectorAll(selector).forEach((el) => {
+      if (el.textContent !== text) {
+        el.textContent = text;
+      }
+    });
+  }
+
+  function buildPerimeterSvg() {
+    if (perimeterTicksBuilt) return;
+    const svg = document.getElementById("perimeter-svg");
+    if (!svg) return;
+    perimeterTicksBuilt = true;
+    const ns = "http://www.w3.org/2000/svg";
+    svg.innerHTML = "";
+    perimeterTicks = [];
+
+    // 60 radial ticks around a rounded-corner square path inside 240x240 viewBox
+    const cx = 120;
+    const cy = 120;
+    const outerR = 112;
+    const innerR = 96;
+
+    for (let i = 0; i < 60; i++) {
+      const angle = ((i / 60) * 360 - 90) * (Math.PI / 180);
+      const ca = Math.cos(angle);
+      const sa = Math.sin(angle);
+      const boxScale = 1 / Math.max(Math.abs(ca), Math.abs(sa));
+      const sqWeight = 0.72;
+      const radialFactor = 1 + (boxScale - 1) * sqWeight;
+      const r1 = Math.min(114, innerR * radialFactor);
+      const r2 = Math.min(117, outerR * radialFactor);
+
+      const line = document.createElementNS(ns, "line");
+      line.setAttribute("x1", (cx + ca * r1).toFixed(1));
+      line.setAttribute("y1", (cy + sa * r1).toFixed(1));
+      line.setAttribute("x2", (cx + ca * r2).toFixed(1));
+      line.setAttribute("y2", (cy + sa * r2).toFixed(1));
+      line.setAttribute("stroke-width", i % 5 === 0 ? "3" : "2.1");
+      line.setAttribute("stroke-linecap", "round");
+      line.setAttribute("stroke", "#2a2722");
+      svg.appendChild(line);
+      perimeterTicks.push(line);
+    }
+  }
+
+  function updatePerimeterSeconds(sec) {
+    if (!perimeterTicksBuilt) buildPerimeterSvg();
+    for (let i = 0; i < perimeterTicks.length; i++) {
+      const active = i <= sec;
+      perimeterTicks[i].setAttribute("stroke", active ? "var(--fg)" : "#26231e");
+      perimeterTicks[i].setAttribute("opacity", active ? "0.92" : "0.7");
+    }
+  }
+
+  function buildAnalogSvg() {
+    if (analogBuilt) return;
+    const svg = document.getElementById("analog-svg");
+    if (!svg) return;
+    analogBuilt = true;
+    const ns = "http://www.w3.org/2000/svg";
+    svg.innerHTML = "";
+
+    const ring = document.createElementNS(ns, "circle");
+    ring.setAttribute("cx", "110");
+    ring.setAttribute("cy", "110");
+    ring.setAttribute("r", "102");
+    ring.setAttribute("fill", "#050505");
+    ring.setAttribute("stroke", "var(--hairline)");
+    ring.setAttribute("stroke-width", "1.5");
+    svg.appendChild(ring);
+
+    for (let i = 0; i < 60; i++) {
+      const a = ((i / 60) * 360 - 90) * (Math.PI / 180);
+      const isHour = i % 5 === 0;
+      const r1 = isHour ? 86 : 93;
+      const r2 = 98;
+      const tick = document.createElementNS(ns, "line");
+      tick.setAttribute("x1", (110 + Math.cos(a) * r1).toFixed(1));
+      tick.setAttribute("y1", (110 + Math.sin(a) * r1).toFixed(1));
+      tick.setAttribute("x2", (110 + Math.cos(a) * r2).toFixed(1));
+      tick.setAttribute("y2", (110 + Math.sin(a) * r2).toFixed(1));
+      tick.setAttribute("stroke", isHour ? "var(--fg)" : "var(--fg-dim)");
+      tick.setAttribute("stroke-width", isHour ? "2.6" : "1.2");
+      tick.setAttribute("stroke-linecap", "round");
+      svg.appendChild(tick);
+    }
+
+    function mkHand(stroke, width, y2) {
+      const h = document.createElementNS(ns, "line");
+      h.setAttribute("x1", "110");
+      h.setAttribute("y1", "110");
+      h.setAttribute("x2", "110");
+      h.setAttribute("y2", String(y2));
+      h.setAttribute("stroke", stroke);
+      h.setAttribute("stroke-width", String(width));
+      h.setAttribute("stroke-linecap", "round");
+      svg.appendChild(h);
+      return h;
+    }
+
+    analogHourHand = mkHand("var(--fg)", 5.5, 58);
+    analogMinHand = mkHand("var(--fg)", 3.5, 34);
+    analogSecHand = mkHand("var(--accent)", 1.8, 28);
+
+    const hub = document.createElementNS(ns, "circle");
+    hub.setAttribute("cx", "110");
+    hub.setAttribute("cy", "110");
+    hub.setAttribute("r", "4.5");
+    hub.setAttribute("fill", "var(--accent)");
+    svg.appendChild(hub);
+  }
+
+  function updateAnalogHands(h24, mins, secs) {
+    if (!analogBuilt) buildAnalogSvg();
+    const hourDeg = ((h24 % 12) + mins / 60) * 30;
+    const minDeg = (mins + secs / 60) * 6;
+    const secDeg = secs * 6;
+    if (analogHourHand) analogHourHand.setAttribute("transform", `rotate(${hourDeg.toFixed(1)} 110 110)`);
+    if (analogMinHand) analogMinHand.setAttribute("transform", `rotate(${minDeg.toFixed(1)} 110 110)`);
+    if (analogSecHand) analogSecHand.setAttribute("transform", `rotate(${secDeg.toFixed(1)} 110 110)`);
+  }
+
+  function renderCalendar(year, month) {
+    const titleStr = `${MONTHS[month]} ${year}`;
+    setAllText(".js-cal-title", titleStr);
+
+    const today = new Date();
+    const isCurrentMonth = today.getFullYear() === year && today.getMonth() === month;
+    // Monday-first index (Mon=0 .. Sun=6)
+    const firstDow = (new Date(year, month, 1).getDay() + 6) % 7;
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const prevMonthDays = new Date(year, month, 0).getDate();
+    const totalCells = firstDow + daysInMonth > 35 ? 42 : 35;
+
+    document.querySelectorAll(".js-cal-days").forEach((daysEl) => {
+      daysEl.innerHTML = "";
+      for (let i = 0; i < totalCells; i++) {
+        const cell = document.createElement("div");
+        cell.className = "cal-day";
+        if (i % 7 >= 5) {
+          cell.classList.add("weekend");
+        }
+        if (i < firstDow) {
+          cell.textContent = String(prevMonthDays - firstDow + i + 1);
+        } else if (i < firstDow + daysInMonth) {
+          const d = i - firstDow + 1;
+          cell.textContent = String(d);
+          cell.classList.add("in-month");
+          if (isCurrentMonth && d === today.getDate()) {
+            cell.classList.add("today");
+          }
+        } else {
+          cell.textContent = String(i - (firstDow + daysInMonth) + 1);
+        }
+        daysEl.appendChild(cell);
+      }
+    });
+  }
+
   function updateClock() {
     const now = new Date();
     const h24 = now.getHours();
     const h12 = h24 % 12 || 12;
+    const mins = now.getMinutes();
+    const secs = now.getSeconds();
     const ampm = h24 >= 12 ? "PM" : "AM";
 
-    document.getElementById("clock-hm").textContent = `${pad2(h12)}:${pad2(now.getMinutes())}`;
-    document.getElementById("clock-ampm").textContent = ampm;
-    document.getElementById("clock-date").textContent =
+    const hmPad = `${pad2(h12)}:${pad2(mins)}`;
+    const hmCompact = `${h12}:${pad2(mins)}`;
+    const dateStr =
       `${DAYS_SHORT[now.getDay()]} · ${MONTHS[now.getMonth()].slice(0, 3).toUpperCase()} ${pad2(now.getDate())} · ${now.getFullYear()}`;
+
+    setAllText(".js-clock-hm", hmPad);
+    setAllText(".js-clock-compact", hmCompact);
+    setAllText(".js-clock-ampm", ampm);
+    setAllText(".js-clock-date", dateStr);
+    setAllText(".js-day-short", DAYS_SHORT[now.getDay()]);
+    setAllText(".js-day-num", String(now.getDate()));
+
+    const hStr = pad2(h12);
+    const mStr = pad2(mins);
+    const d0 = document.getElementById("split-d0");
+    const d1 = document.getElementById("split-d1");
+    const d2 = document.getElementById("split-d2");
+    const d3 = document.getElementById("split-d3");
+    if (d0) d0.textContent = hStr[0];
+    if (d1) d1.textContent = hStr[1];
+    if (d2) d2.textContent = mStr[0];
+    if (d3) d3.textContent = mStr[1];
+
+    updatePerimeterSeconds(secs);
+    updateAnalogHands(h24, mins, secs);
 
     const dayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
     if (dayKey !== lastRenderedDayKey) {
@@ -55,52 +281,144 @@
     }
   }
 
-  function renderCalendar(year, month) {
-    const titleEl = document.getElementById("cal-title");
-    const daysEl = document.getElementById("cal-days");
-    if (!titleEl || !daysEl) return;
-    titleEl.textContent = `${MONTHS[month]} ${year}`;
-    daysEl.innerHTML = "";
-
-    const today = new Date();
-    const isCurrentMonth = today.getFullYear() === year && today.getMonth() === month;
-    const firstDow = new Date(year, month, 1).getDay();
-    const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const prevMonthDays = new Date(year, month, 0).getDate();
-
-    const totalCells = firstDow + daysInMonth > 35 ? 42 : 35;
-    for (let i = 0; i < totalCells; i++) {
-      const cell = document.createElement("div");
-      cell.className = "cal-day";
-      if (i < firstDow) {
-        cell.textContent = String(prevMonthDays - firstDow + i + 1);
-      } else if (i < firstDow + daysInMonth) {
-        const d = i - firstDow + 1;
-        cell.textContent = String(d);
-        cell.classList.add("in-month");
-        if (isCurrentMonth && d === today.getDate()) {
-          cell.classList.add("today");
-        }
-      } else {
-        cell.textContent = String(i - (firstDow + daysInMonth) + 1);
+  function evaluateNightMode(lux) {
+    const mode = currentTheme.night_mode || "auto";
+    const thresh = Number(currentTheme.night_lux_threshold || 3.5);
+    let nextNight = nightActive;
+    if (mode === "on") {
+      nextNight = true;
+    } else if (mode === "off") {
+      nextNight = false;
+    } else if (lux != null && lux >= 0) {
+      if (!nightActive && lux <= thresh) {
+        nextNight = true;
+      } else if (nightActive && lux >= thresh + 2.5) {
+        nextNight = false;
       }
-      daysEl.appendChild(cell);
+    }
+    if (nextNight !== nightActive) {
+      nightActive = nextNight;
+      document.body.classList.toggle("night-mode", nightActive);
     }
   }
 
   function updateNativeSensorStatus() {
     const luxEl = document.getElementById("lux-status");
-    const focusLuxEl = document.getElementById("focus-lux");
-    if (!window.OrbisNative) return;
-    try {
-      const lux = typeof window.OrbisNative.getAmbientLux === "function" ? window.OrbisNative.getAmbientLux() : null;
-      const brt = typeof window.OrbisNative.getBrightness === "function" ? window.OrbisNative.getBrightness() : null;
+    let lux = null;
+    let brt = null;
+    if (window.OrbisNative) {
+      try {
+        lux = typeof window.OrbisNative.getAmbientLux === "function" ? window.OrbisNative.getAmbientLux() : null;
+        brt = typeof window.OrbisNative.getBrightness === "function" ? window.OrbisNative.getBrightness() : null;
+      } catch (_) {}
+    }
+    evaluateNightMode(lux);
+    if (isDeckMode && luxEl) {
       const brtPct = brt != null ? Math.round(brt * 100) : "--";
-      const compactFooter = isDeckMode || window.innerWidth <= 780;
-      const fullText = lux != null && lux >= 0 ? `LUX ${Math.round(lux)} · BRT ${brtPct}%` : `BRT ${brtPct}%`;
-      if (luxEl) luxEl.textContent = compactFooter ? `BRT ${brtPct}%` : fullText;
-      if (focusLuxEl) focusLuxEl.textContent = fullText;
-    } catch (_) {}
+      luxEl.textContent = `BRT ${brtPct}%`;
+    }
+  }
+
+  function refreshHudFaultAlert() {
+    if (isDeckMode) return;
+    const pill = document.getElementById("hud-alert-pill");
+    if (!pill) return;
+    let msg = "";
+    if (!wsConnected) {
+      msg = "MAC OFFLINE";
+    } else if (latestHudPhone && latestHudPhone.connected && latestHudPhone.capacity != null) {
+      const cap = Number(latestHudPhone.capacity);
+      const ma = latestHudPhone.current_ma != null ? Number(latestHudPhone.current_ma) : 0;
+      const temp = latestHudPhone.temp_c != null ? Number(latestHudPhone.temp_c) : 0;
+      if (temp >= 38.0) {
+        msg = `BATTERY WARM · ${temp.toFixed(1)}°C`;
+      } else if (cap >= 85 && ma > 200) {
+        msg = `BYPASS FAULT · ${cap}% +${ma} mA`;
+      } else if (cap <= 25) {
+        msg = `BATTERY LOW · ${cap}%`;
+      }
+    }
+    if (msg !== lastHudFault) {
+      lastHudFault = msg;
+      pill.textContent = msg;
+      pill.classList.toggle("hidden", !msg);
+    }
+  }
+
+  function showFaceToast(faceKey) {
+    const toast = document.getElementById("face-toast");
+    if (!toast) return;
+    toast.textContent = FACE_LABELS[faceKey] || faceKey.toUpperCase();
+    toast.classList.remove("hidden");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast.classList.add("hidden");
+    }, 1800);
+  }
+
+  function showHudChrome() {
+    if (isDeckMode) return;
+    const nav = document.getElementById("hud-floating-nav");
+    const rail = document.getElementById("face-rail");
+    if (nav) nav.classList.add("visible");
+    if (rail && currentPageIdx === 0) rail.classList.add("visible");
+
+    if (chromeHideTimer) {
+      clearTimeout(chromeHideTimer);
+      chromeHideTimer = null;
+    }
+    if (currentTheme.auto_hide_controls && currentPageIdx === 0) {
+      chromeHideTimer = setTimeout(() => {
+        if (nav) nav.classList.remove("visible");
+        if (rail) rail.classList.remove("visible");
+      }, CHROME_HIDE_MS);
+    }
+  }
+
+  function renderFaceRail() {
+    const rail = document.getElementById("face-rail");
+    if (!rail) return;
+    rail.innerHTML = "";
+    const active = currentTheme.clock_face || "duo_perimeter";
+    FACE_ORDER.forEach((faceKey) => {
+      const dot = document.createElement("span");
+      dot.className = "face-rail-dot" + (faceKey === active ? " active" : "");
+      rail.appendChild(dot);
+    });
+  }
+
+  function applyTheme(theme) {
+    if (!theme || typeof theme !== "object") return;
+    currentTheme = Object.assign({}, currentTheme, theme);
+
+    const palette = currentTheme.palette || "amber";
+    const face = FACE_ORDER.indexOf(currentTheme.clock_face) >= 0 ? currentTheme.clock_face : "duo_perimeter";
+    const duoRight = currentTheme.duo_right || "calendar";
+
+    document.body.setAttribute("data-palette", palette);
+    document.body.setAttribute("data-clock-face", face);
+    document.body.setAttribute("data-duo-right", duoRight);
+
+    document.querySelectorAll(".face-view").forEach((el) => {
+      el.classList.toggle("hidden", el.dataset.face !== face);
+    });
+
+    document.querySelectorAll(".duo-widget").forEach((el) => {
+      const show =
+        (duoRight === "calendar" && el.classList.contains("duo-w-calendar")) ||
+        (duoRight === "telemetry" && el.classList.contains("duo-w-telemetry")) ||
+        (duoRight === "media" && el.classList.contains("duo-w-media"));
+      el.classList.toggle("hidden", !show);
+    });
+
+    if (window.OrbisBurnIn && typeof window.OrbisBurnIn.setMeshMode === "function") {
+      window.OrbisBurnIn.setMeshMode(isDeckMode ? "off" : (currentTheme.burnin_mesh || "chessboard"));
+    }
+    evaluateNightMode(null);
+    renderFaceRail();
+    if (!isDeckMode && currentTheme.auto_hide_controls === false) {
+      showHudChrome();
+    }
   }
 
   function applyTelemetry(data) {
@@ -110,77 +428,47 @@
     const ram = mac.ram || {};
     const net = mac.net || {};
     const media = data.media || {};
-    const phone = data.phone || {};
 
     const cpuPct = mac.cpu_pct != null ? Number(mac.cpu_pct) : 0;
-    document.getElementById("stat-cpu").textContent = `${cpuPct.toFixed(1)}%`;
-    const cpuBar = document.getElementById("bar-cpu");
-    cpuBar.style.width = `${Math.min(100, Math.max(0, cpuPct))}%`;
-    cpuBar.classList.toggle("high", cpuPct >= 80);
+    setAllText(".js-stat-cpu", `${cpuPct.toFixed(1)}%`);
+    document.querySelectorAll(".js-bar-cpu").forEach((bar) => {
+      bar.style.width = `${Math.min(100, Math.max(0, cpuPct))}%`;
+      bar.classList.toggle("high", cpuPct >= 80);
+    });
 
     const ramPct = ram.pct != null ? Number(ram.pct) : 0;
-    document.getElementById("stat-ram").textContent =
-      ram.used_gb != null ? `${ram.used_gb}/${ram.total_gb} GB (${Math.round(ramPct)}%)` : "-- / -- GB";
-    const ramBar = document.getElementById("bar-ram");
-    ramBar.style.width = `${Math.min(100, Math.max(0, ramPct))}%`;
-    ramBar.classList.toggle("high", ramPct >= 85);
+    const ramText = ram.used_gb != null ? `${ram.used_gb}/${ram.total_gb} GB (${Math.round(ramPct)}%)` : "-- / -- GB";
+    setAllText(".js-stat-ram", ramText);
+    document.querySelectorAll(".js-bar-ram").forEach((bar) => {
+      bar.style.width = `${Math.min(100, Math.max(0, ramPct))}%`;
+      bar.classList.toggle("high", ramPct >= 85);
+    });
 
-    document.getElementById("stat-net").textContent =
-      `↓${formatRate(net.down_kbps || 0)} ↑${formatRate(net.up_kbps || 0)}`;
+    setAllText(".js-stat-net", `↓${formatRate(net.down_kbps || 0)} ↑${formatRate(net.up_kbps || 0)}`);
     const activeApp = mac.active_app || "--";
-    document.getElementById("stat-app").textContent = activeApp;
+    setAllText(".js-stat-app", activeApp);
     const deckAppNow = document.getElementById("deck-app-now");
     if (deckAppNow) deckAppNow.textContent = `ACTIVE: ${activeApp}`;
 
-    const loadEl = document.getElementById("stat-load");
-    if (loadEl && Array.isArray(mac.load_avg) && mac.load_avg.length === 3) {
-      loadEl.textContent = mac.load_avg.map((v) => Number(v).toFixed(2)).join(" · ");
+    if (Array.isArray(mac.load_avg) && mac.load_avg.length === 3) {
+      setAllText(".js-stat-load", mac.load_avg.map((v) => Number(v).toFixed(2)).join(" · "));
     }
 
-    const dot = document.getElementById("media-dot");
-    const mediaText = document.getElementById("media-text");
-    if (media.title) {
-      mediaText.textContent = media.artist ? `${media.title} — ${media.artist}` : media.title;
-      dot.classList.toggle("playing", media.state === "playing");
-    } else {
-      mediaText.textContent = "MEDIA STANDBY";
-      dot.classList.remove("playing");
-    }
+    const mediaSummary = media.title
+      ? (media.artist ? `${media.title} — ${media.artist}` : media.title)
+      : "MEDIA STANDBY";
+    const isPlaying = media.state === "playing";
+    setAllText(".js-media-text", mediaSummary);
+    setAllText(".js-media-title", media.title || "MEDIA STANDBY");
+    setAllText(".js-media-artist", media.artist || "Mac Audio Output");
+    setAllText(".js-media-state-label", isPlaying ? "PLAYING" : "STANDBY");
+    document.querySelectorAll(".js-media-dot").forEach((dot) => {
+      dot.classList.toggle("playing", isPlaying);
+    });
 
-    const camoEl = document.getElementById("camo-status");
-    if (!isDeckMode && camoEl) {
-      if (mac.webcam_active || mac.camo_active) {
-        camoEl.textContent = "CAM ACTIVE";
-        camoEl.className = "text-ok hud-only";
-      } else {
-        camoEl.textContent = "CAM READY";
-        camoEl.className = "hud-only";
-      }
-    }
-
-    const phoneEl = document.getElementById("phone-status");
-    const focusBatEl = document.getElementById("focus-bat");
-    const batDot = document.getElementById("bat-dot");
     if (!isDeckMode) {
-      const hudPhone = data.hud_device || data.phone || {};
-      if (hudPhone.connected && hudPhone.capacity != null) {
-        const curr = hudPhone.current_ma != null ? ` · ${hudPhone.current_ma} mA` : "";
-        const temp = hudPhone.temp_c != null ? ` · ${hudPhone.temp_c}°C` : "";
-        const summary = `BAT ${hudPhone.capacity}% ${hudPhone.mode}${curr}${temp}`;
-        if (phoneEl) {
-          phoneEl.textContent = summary;
-          const isWarm = hudPhone.temp_c != null && hudPhone.temp_c >= 38.0;
-          phoneEl.classList.toggle("text-warn", isWarm);
-          if (batDot) {
-            batDot.classList.toggle("dot-warn", isWarm);
-            batDot.classList.toggle("dot-ok", !isWarm);
-          }
-        }
-        if (focusBatEl) focusBatEl.textContent = `${hudPhone.capacity}% ${hudPhone.mode}${curr}${temp}`;
-      } else {
-        if (phoneEl) phoneEl.textContent = "BAT --%";
-        if (focusBatEl) focusBatEl.textContent = "--";
-      }
+      latestHudPhone = data.hud_device || data.phone || null;
+      refreshHudFaultAlert();
     }
 
     if (clientTier === "lan" && typeof mac.awake === "boolean") {
@@ -223,9 +511,8 @@
   function renderDeckBatteryState(pct, charging) {
     const phoneEl = document.getElementById("phone-status");
     const batDot = document.getElementById("bat-dot");
-    const hint = document.getElementById("deck-bat-hint");
     if (pct == null || pct < 0) {
-      if (phoneEl) phoneEl.textContent = "DECK BAT --%";
+      if (phoneEl) phoneEl.textContent = "DECK --%";
       return;
     }
     const chgTag = charging ? " CHG" : "";
@@ -237,17 +524,6 @@
     if (batDot) {
       batDot.classList.toggle("dot-warn", warn);
       batDot.classList.toggle("dot-ok", !warn);
-    }
-    if (hint) {
-      if (charging && pct >= 75) {
-        hint.textContent = `DECK BATTERY ${pct}% — UNPLUG TO PROTECT CELL`;
-        hint.classList.remove("hidden");
-      } else if (!charging && pct <= 30) {
-        hint.textContent = `DECK BATTERY ${pct}% — PLUG IN TO CHARGE`;
-        hint.classList.remove("hidden");
-      } else {
-        hint.classList.add("hidden");
-      }
     }
   }
 
@@ -285,9 +561,6 @@
     } else if (action.startsWith("trackpad:")) {
       const padStatus = document.getElementById("pad-status");
       if (padStatus) padStatus.textContent = ack.ok ? label.replace(/_/g, " ") : `ERR · ${detail}`;
-    } else if (action === "sleep_display") {
-      const focusAck = document.getElementById("focus-ack");
-      if (focusAck) focusAck.textContent = msg;
     } else {
       const deckAck = document.getElementById("deck-ack");
       const shortAck = document.getElementById("short-ack");
@@ -308,15 +581,14 @@
       if (confirmLabel && !btn.classList.contains("armed")) {
         btn.classList.add("armed");
         btn.textContent = confirmLabel;
-        const ackId = btn.dataset.action === "sleep_display" ? "focus-ack" : "mon-ack";
-        const ackEl = document.getElementById(ackId);
+        const ackEl = document.getElementById("mon-ack");
         if (ackEl) ackEl.textContent = "TAP AGAIN TO CONFIRM";
         if (confirmTimer) clearTimeout(confirmTimer);
         confirmTimer = setTimeout(() => {
           btn.classList.remove("armed");
           btn.textContent = baseLabel;
           if (ackEl && ackEl.textContent === "TAP AGAIN TO CONFIRM") {
-            ackEl.textContent = btn.dataset.action === "sleep_display" ? "PASSIVE" : "READY";
+            ackEl.textContent = "READY";
           }
           confirmTimer = null;
         }, 3500);
@@ -363,14 +635,12 @@
 
   function getVisiblePages() {
     return Array.from(document.querySelectorAll("#pager-track .page"))
-      .filter((el) => !el.classList.contains("hidden"))
-      .sort((a, b) => Number(getComputedStyle(a).order || 0) - Number(getComputedStyle(b).order || 0));
+      .filter((el) => !el.classList.contains("hidden"));
   }
 
-  function rebuildPagerNav() {
-    const nav = document.getElementById("pager-nav");
-    if (!nav) return;
-    nav.innerHTML = "";
+  function buildNavPills(container) {
+    if (!container) return;
+    container.innerHTML = "";
     const pages = getVisiblePages();
     pages.forEach((page, idx) => {
       const pill = document.createElement("button");
@@ -385,14 +655,20 @@
       pill.appendChild(dot);
       pill.appendChild(label);
       pill.addEventListener("click", () => goToPage(idx));
-      nav.appendChild(pill);
+      container.appendChild(pill);
     });
+  }
+
+  function rebuildPagerNav() {
+    buildNavPills(document.getElementById("pager-nav"));
+    buildNavPills(document.getElementById("hud-floating-nav"));
   }
 
   function updateActiveNavPill(idx) {
     currentPageIdx = idx;
-    document.querySelectorAll("#pager-nav .pager-pill").forEach((pill, i) => {
-      pill.classList.toggle("active", i === idx);
+    document.querySelectorAll("#pager-nav .pager-pill, #hud-floating-nav .pager-pill").forEach((pill, i) => {
+      const total = getVisiblePages().length || 1;
+      pill.classList.toggle("active", (i % total) === idx);
     });
   }
 
@@ -404,6 +680,7 @@
     track.scrollTo({ left: clamped * track.clientWidth, behavior: "smooth" });
     updateActiveNavPill(clamped);
     scheduleHudReturn();
+    showHudChrome();
   }
 
   function scheduleHudReturn() {
@@ -430,93 +707,65 @@
         if (idx !== currentPageIdx) {
           updateActiveNavPill(idx);
           scheduleHudReturn();
+          showHudChrome();
         }
       }, 60);
     }, { passive: true });
-    ["touchstart", "pointerdown"].forEach((ev) => {
-      track.addEventListener(ev, scheduleHudReturn, { passive: true });
+    ["touchstart", "pointerdown", "click"].forEach((ev) => {
+      track.addEventListener(ev, () => {
+        scheduleHudReturn();
+        showHudChrome();
+      }, { passive: true });
     });
     window.addEventListener("resize", () => {
       track.scrollTo({ left: currentPageIdx * (track.clientWidth || 0), behavior: "auto" });
     });
   }
 
-  function renderPomodoro() {
-    const mm = pad2(Math.floor(Math.max(0, pomoSecondsLeft) / 60));
-    const ss = pad2(Math.max(0, pomoSecondsLeft) % 60);
-    const timeStr = `${mm}:${ss}`;
-    const stateStr = pomoSecondsLeft === 0
-      ? `${pomoMode} DONE`
-      : (pomoRunning ? `${pomoMode} · LIVE` : `${pomoMode} · READY`);
+  function initVerticalFaceSwipe() {
+    if (isDeckMode) return;
+    const stage = document.getElementById("hud-face-stage");
+    if (!stage) return;
+    let startX = 0;
+    let startY = 0;
+    let tracking = false;
 
-    ["pomo-hud-time", "pomo-deck-time"].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = timeStr;
-    });
-    ["pomo-hud-state", "pomo-deck-state"].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = stateStr;
-    });
-    document.querySelectorAll('[data-pomo="toggle"]').forEach((btn) => {
-      btn.textContent = pomoRunning ? "PAUSE" : "START";
-      btn.classList.toggle("active", pomoRunning);
-    });
-  }
+    stage.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) return;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      tracking = true;
+    }, { passive: true });
 
-  function initPomodoro() {
-    renderPomodoro();
-    document.querySelectorAll("[data-pomo]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const cmd = btn.dataset.pomo;
-        if (cmd === "toggle") {
-          if (pomoRunning) {
-            pomoRunning = false;
-            if (pomoInterval) {
-              clearInterval(pomoInterval);
-              pomoInterval = null;
-            }
-          } else {
-            if (pomoSecondsLeft <= 0) {
-              pomoSecondsLeft = (pomoMode === "BREAK" ? 5 : 25) * 60;
-            }
-            pomoRunning = true;
-            pomoInterval = setInterval(() => {
-              if (pomoSecondsLeft > 0) {
-                pomoSecondsLeft -= 1;
-              } else {
-                pomoRunning = false;
-                clearInterval(pomoInterval);
-                pomoInterval = null;
-              }
-              renderPomodoro();
-            }, 1000);
-          }
-        } else if (cmd === "work" || cmd === "reset") {
-          pomoRunning = false;
-          if (pomoInterval) {
-            clearInterval(pomoInterval);
-            pomoInterval = null;
-          }
-          pomoMode = "WORK";
-          pomoSecondsLeft = 25 * 60;
-        } else if (cmd === "break") {
-          pomoRunning = false;
-          if (pomoInterval) {
-            clearInterval(pomoInterval);
-            pomoInterval = null;
-          }
-          pomoMode = "BREAK";
-          pomoSecondsLeft = 5 * 60;
-        }
-        renderPomodoro();
-      });
-    });
+    stage.addEventListener("touchend", (e) => {
+      if (!tracking || !e.changedTouches.length) return;
+      tracking = false;
+      const dx = e.changedTouches[0].clientX - startX;
+      const dy = e.changedTouches[0].clientY - startY;
+      if (Math.abs(dy) < 48 || Math.abs(dy) <= Math.abs(dx) * 1.25) {
+        return;
+      }
+      const curIdx = Math.max(0, FACE_ORDER.indexOf(currentTheme.clock_face));
+      const nextIdx = dy < 0
+        ? (curIdx + 1) % FACE_ORDER.length
+        : (curIdx - 1 + FACE_ORDER.length) % FACE_ORDER.length;
+      const nextFace = FACE_ORDER[nextIdx];
+      applyTheme({ clock_face: nextFace });
+      showFaceToast(nextFace);
+      showHudChrome();
+      if (ws && ws.readyState === WebSocket.OPEN && clientTier === "wired") {
+        ws.send(JSON.stringify({ type: "set_theme", theme: { clock_face: nextFace } }));
+      }
+    }, { passive: true });
   }
 
   function applyCapabilities(msg) {
     clientTier = msg.tier || "wired";
     canControlMonitor = Boolean(msg.capabilities && msg.capabilities.monitor_ddc);
     canTrackpad = Boolean(msg.capabilities && msg.capabilities.trackpad);
+    if (msg.theme) {
+      applyTheme(msg.theme);
+    }
     setWsStatus(clientTier === "lan" ? "WIFI LIVE" : "USB LIVE", true);
 
     const monPage = document.querySelector(".page-monitor");
@@ -543,6 +792,7 @@
   }
 
   function onConnected() {
+    wsConnected = true;
     if (offlineSleepTimer) {
       clearTimeout(offlineSleepTimer);
       offlineSleepTimer = null;
@@ -551,10 +801,13 @@
       window.OrbisNative.setKeepScreenOn(true);
     }
     setWsStatus(clientTier === "lan" ? "WIFI LIVE" : "USB LIVE", true);
+    refreshHudFaultAlert();
   }
 
   function onDisconnected() {
+    wsConnected = false;
     setWsStatus("MAC OFFLINE", false);
+    refreshHudFaultAlert();
     if (!offlineSleepTimer) {
       offlineSleepTimer = setTimeout(() => {
         if (window.OrbisNative && typeof window.OrbisNative.setKeepScreenOn === "function") {
@@ -589,6 +842,7 @@
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type === "hello") applyCapabilities(msg);
+        else if (msg.type === "theme_update") applyTheme(msg.theme);
         else if (msg.type === "deck_update") applyDeckConfig(msg.deck);
         else if (msg.type === "telemetry") applyTelemetry(msg);
         else if (msg.type === "ack") handleActionAck(msg);
@@ -622,7 +876,7 @@
     let naturalScroll = true;
     let dragLocked = false;
 
-    let touchMode = "none"; // "move" | "scroll"
+    let touchMode = "none";
     let maxFingers = 0;
     let startTime = 0;
     let totalTravel = 0;
@@ -843,9 +1097,10 @@
     document.querySelectorAll(".page-deck, .page-shortcuts, .page-trackpad").forEach((el) => {
       el.classList.toggle("hidden", !isDeckMode);
     });
-    document.querySelectorAll(".page-monitor, .page-focus").forEach((el) => {
-      el.classList.toggle("hidden", isDeckMode);
-    });
+    const monPage = document.querySelector(".page-monitor");
+    if (monPage) {
+      monPage.classList.toggle("hidden", isDeckMode);
+    }
 
     if (track) {
       track.scrollLeft = 0;
@@ -860,12 +1115,13 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
-    if (window.OrbisBurnIn && typeof window.OrbisBurnIn.init === "function") {
-      window.OrbisBurnIn.init();
-    }
     initModeAndButtons();
+    if (window.OrbisBurnIn && typeof window.OrbisBurnIn.init === "function") {
+      window.OrbisBurnIn.init(!isDeckMode);
+    }
+    applyTheme(currentTheme);
     initPager();
-    initPomodoro();
+    initVerticalFaceSwipe();
     initTrackpad();
     updateClock();
     updateNativeSensorStatus();

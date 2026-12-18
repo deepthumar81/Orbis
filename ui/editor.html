@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Orbis Deck Board Editor</title>
+  <title>Orbis Deck & HUD Editor</title>
   <style>
     :root {
       --bg: #050505;
@@ -11,7 +11,7 @@
       --border: #25221d;
       --fg: #e8e4dc;
       --mid: #9c968a;
-      --accent: #e0a458;
+      --accent: #e5a657;
       --ok: #6ab07e;
       --warn: #d96b5c;
       --mono: ui-monospace, "SF Mono", "Roboto Mono", monospace;
@@ -22,7 +22,7 @@
       color: var(--fg);
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
       padding: 28px 20px 48px;
-      max-width: 920px;
+      max-width: 960px;
       margin: 0 auto;
     }
     header {
@@ -31,7 +31,7 @@
       align-items: center;
       padding-bottom: 16px;
       border-bottom: 1px solid var(--border);
-      margin-bottom: 22px;
+      margin-bottom: 18px;
       gap: 12px;
     }
     h1 {
@@ -64,6 +64,11 @@
       border-color: #4a2621;
       color: var(--warn);
     }
+    .btn.selected {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: #1c150c;
+    }
     section {
       background: var(--card);
       border: 1px solid var(--border);
@@ -77,6 +82,65 @@
       letter-spacing: 0.14em;
       color: var(--mid);
       margin-bottom: 12px;
+    }
+    .diag-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+    .diag-box {
+      background: #060606;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .diag-k {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      letter-spacing: 0.12em;
+      color: var(--mid);
+      margin-bottom: 4px;
+    }
+    .diag-v {
+      font-family: var(--mono);
+      font-size: 0.88rem;
+      color: var(--fg);
+    }
+    .theme-group {
+      margin-bottom: 14px;
+    }
+    .theme-label {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      letter-spacing: 0.12em;
+      color: var(--mid);
+      margin-bottom: 7px;
+      display: block;
+    }
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .swatch {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .swatch-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .thresh-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .thresh-row input[type="number"] {
+      width: 90px;
     }
     .list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
     .row {
@@ -111,36 +175,218 @@
   <header>
     <div>
       <h1>ORBIS · BOARD EDITOR</h1>
-      <div class="sub">Localhost-only Mac Deck configurator · Changes push live to Honor 7X</div>
+      <div class="sub">Localhost-only HUD Theme, Diagnostics &amp; Mac Deck configurator · Syncs live to Moto G31 &amp; Honor 7X</div>
     </div>
     <div class="actions-bar">
       <button class="btn" id="btn-reload" type="button">RELOAD</button>
-      <button class="btn btn-primary" id="btn-save" type="button">SAVE & SYNC</button>
+      <button class="btn btn-primary" id="btn-save" type="button">SAVE &amp; SYNC DECK</button>
     </div>
   </header>
 
-  <div id="status" class="status" style="margin-bottom: 14px;">Loading deck.json...</div>
+  <div id="status" class="status" style="margin-bottom: 14px;">Loading configuration...</div>
 
   <section>
-    <h2>MAC APPS (PAGE 0 · UP TO 8 SHOWN)</h2>
+    <h2>LIVE MOTO DIAGNOSTICS (OFFLOADED FROM HOME SCREEN)</h2>
+    <div class="diag-grid">
+      <div class="diag-box">
+        <div class="diag-k">MOTO BATTERY BYPASS</div>
+        <div id="diag-bat" class="diag-v">--</div>
+      </div>
+      <div class="diag-box">
+        <div class="diag-k">MOTO CELL TEMP</div>
+        <div id="diag-temp" class="diag-v">--</div>
+      </div>
+      <div class="diag-box">
+        <div class="diag-k">MONITOR DDC/CI</div>
+        <div id="diag-mon" class="diag-v">--</div>
+      </div>
+      <div class="diag-box">
+        <div class="diag-k">WEBCAM / MAC APP</div>
+        <div id="diag-cam" class="diag-v">--</div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>APPEARANCE &amp; MOTO HUD CONTROL (APPLIES IMMEDIATELY)</h2>
+
+    <div class="theme-group">
+      <span class="theme-label">CLOCK FACE (MOTO HUD VERTICAL PAGES)</span>
+      <div id="theme-faces" class="pill-row"></div>
+    </div>
+
+    <div class="theme-group">
+      <span class="theme-label">DUO RIGHT WIDGET (PERIMETER &amp; ANALOG FACES)</span>
+      <div id="theme-duo" class="pill-row"></div>
+    </div>
+
+    <div class="theme-group">
+      <span class="theme-label">COLOR PALETTE (BOTH PHONES)</span>
+      <div id="theme-palettes" class="pill-row"></div>
+    </div>
+
+    <div class="theme-group">
+      <span class="theme-label">AMOLED BURN-IN PROTECTION (ALTERNATING 2x2 CHESSBOARD + SHIFT)</span>
+      <div id="theme-mesh" class="pill-row"></div>
+    </div>
+
+    <div class="theme-group" style="margin-bottom: 0;">
+      <span class="theme-label">NIGHT MODE &amp; HUD CHROME</span>
+      <div class="thresh-row">
+        <div id="theme-night" class="pill-row"></div>
+        <label class="theme-label" style="margin: 0;">AUTO LUX THRESHOLD:
+          <input id="night-thresh" type="number" min="0.5" max="50" step="0.5" value="3.5" />
+        </label>
+        <button id="btn-autohide" class="btn" type="button">AUTO-HIDE CHROME: ON</button>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>MAC APPS (DECK PAGE 0 · UP TO 8 SHOWN)</h2>
     <div id="apps-list" class="list"></div>
     <button class="btn" id="add-app" type="button">+ ADD APP</button>
   </section>
 
   <section>
-    <h2>WORKSPACE URLS (PAGE 1 · HTTPS/HTTP ONLY)</h2>
+    <h2>WORKSPACE URLS (DECK PAGE 1 · HTTPS/HTTP ONLY)</h2>
     <div id="urls-list" class="list"></div>
     <button class="btn" id="add-url" type="button">+ ADD URL</button>
   </section>
 
   <script>
     (function () {
+      const FACES = [
+        ["duo_perimeter", "PERIMETER DUO"],
+        ["duo_telemetry", "STUDIO TELEMETRY"],
+        ["split_blocks", "4-COL SPLIT"],
+        ["neon_tube", "NEON TUBE"],
+        ["bold_digital", "BOLD DIGITAL"],
+        ["outline_ambient", "OUTLINE AMBIENT"],
+        ["analog_duo", "ANALOG DUO"]
+      ];
+      const DUO_WIDGETS = [
+        ["calendar", "CALENDAR (MON-1ST)"],
+        ["telemetry", "MAC TELEMETRY"],
+        ["media", "NOW PLAYING"]
+      ];
+      const PALETTES = [
+        ["amber", "AMBER", "#e5a657"],
+        ["lavender", "LAVENDER", "#b8a4f8"],
+        ["emerald", "EMERALD", "#3be088"],
+        ["cyan", "CYAN", "#59d2e8"],
+        ["coral", "CORAL", "#f06e5c"],
+        ["mono", "MONO", "#ece7df"]
+      ];
+      const MESH_MODES = [
+        ["chessboard", "CHESSBOARD 50% (PRO)"],
+        ["subtle", "SUBTLE MESH"],
+        ["off", "OFF"]
+      ];
+      const NIGHT_MODES = [
+        ["auto", "AUTO (SENSOR LUX)"],
+        ["on", "FORCE RED NIGHT"],
+        ["off", "OFF"]
+      ];
+
       let deck = { apps: [], urls: [], quick_actions: [] };
+      let theme = {
+        clock_face: "duo_perimeter",
+        duo_right: "calendar",
+        palette: "amber",
+        night_mode: "auto",
+        night_lux_threshold: 3.5,
+        burnin_mesh: "chessboard",
+        auto_hide_controls: true
+      };
       const statusEl = document.getElementById("status");
 
       function setStatus(msg, cls) {
         statusEl.textContent = msg;
         statusEl.className = "status" + (cls ? " " + cls : "");
+      }
+
+      function renderThemePills(containerId, items, activeVal, onPick, withSwatch) {
+        const root = document.getElementById(containerId);
+        if (!root) return;
+        root.innerHTML = "";
+        items.forEach((entry) => {
+          const val = entry[0];
+          const label = entry[1];
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn" + (withSwatch ? " swatch" : "") + (val === activeVal ? " selected" : "");
+          if (withSwatch && entry[2]) {
+            const dot = document.createElement("span");
+            dot.className = "swatch-dot";
+            dot.style.background = entry[2];
+            btn.appendChild(dot);
+          }
+          const span = document.createElement("span");
+          span.textContent = label;
+          btn.appendChild(span);
+          btn.addEventListener("click", () => onPick(val));
+          root.appendChild(btn);
+        });
+      }
+
+      function renderThemeControls() {
+        renderThemePills("theme-faces", FACES, theme.clock_face, (v) => updateTheme({ clock_face: v }), false);
+        renderThemePills("theme-duo", DUO_WIDGETS, theme.duo_right, (v) => updateTheme({ duo_right: v }), false);
+        renderThemePills("theme-palettes", PALETTES, theme.palette, (v) => updateTheme({ palette: v }), true);
+        renderThemePills("theme-mesh", MESH_MODES, theme.burnin_mesh, (v) => updateTheme({ burnin_mesh: v }), false);
+        renderThemePills("theme-night", NIGHT_MODES, theme.night_mode, (v) => updateTheme({ night_mode: v }), false);
+
+        const threshInput = document.getElementById("night-thresh");
+        if (threshInput) threshInput.value = String(theme.night_lux_threshold || 3.5);
+        const autoBtn = document.getElementById("btn-autohide");
+        if (autoBtn) {
+          const on = theme.auto_hide_controls !== false;
+          autoBtn.textContent = "AUTO-HIDE CHROME: " + (on ? "ON" : "OFF");
+          autoBtn.classList.toggle("selected", on);
+        }
+      }
+
+      async function updateTheme(patch) {
+        const nextTheme = Object.assign({}, theme, patch);
+        try {
+          const res = await fetch("/api/theme", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(nextTheme)
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            setStatus("Theme error: " + (data.error || res.status), "err");
+            return;
+          }
+          theme = data.theme;
+          renderThemeControls();
+          setStatus("Theme synced live to Moto HUD & Honor Deck.", "ok");
+        } catch (err) {
+          setStatus("Theme update failed: " + err.message, "err");
+        }
+      }
+
+      async function pollDiagnostics() {
+        try {
+          const res = await fetch("/api/status", { cache: "no-store" });
+          if (!res.ok) return;
+          const snap = await res.json();
+          const ph = snap.hud_device || snap.phone || {};
+          const mon = snap.monitor || {};
+          const mac = snap.mac || {};
+
+          document.getElementById("diag-bat").textContent = ph.connected && ph.capacity != null
+            ? (ph.capacity + "% " + ph.mode + " · " + (ph.current_ma != null ? ph.current_ma : "--") + " mA")
+            : "DISCONNECTED";
+          document.getElementById("diag-temp").textContent = ph.temp_c != null ? (ph.temp_c + " °C") : "--";
+          document.getElementById("diag-mon").textContent = mon.available
+            ? ((mon.input || "ONLINE") + " · BRT " + (mon.brightness != null ? mon.brightness : "--") + "%")
+            : "NO DDC";
+          document.getElementById("diag-cam").textContent =
+            (mac.webcam_active ? "CAM ACTIVE" : "CAM READY") + " · " + (mac.active_app || "--");
+        } catch (_) {}
       }
 
       function slugify(prefix, text, used) {
@@ -219,13 +465,21 @@
         renderList("urls-list", deck.urls || [], "url", "https://...");
       }
 
-      async function loadDeck() {
+      async function loadAll() {
         try {
-          const res = await fetch("/api/deck", { cache: "no-store" });
-          if (!res.ok) throw new Error("HTTP " + res.status);
-          deck = await res.json();
-          renderAll();
-          setStatus("Loaded " + deck.apps.length + " apps, " + deck.urls.length + " URLs.", "ok");
+          const [deckRes, themeRes] = await Promise.all([
+            fetch("/api/deck", { cache: "no-store" }),
+            fetch("/api/theme", { cache: "no-store" })
+          ]);
+          if (deckRes.ok) {
+            deck = await deckRes.json();
+            renderAll();
+          }
+          if (themeRes.ok) {
+            theme = await themeRes.json();
+            renderThemeControls();
+          }
+          setStatus("Loaded configuration cleanly.", "ok");
         } catch (err) {
           setStatus("Load failed: " + err.message, "err");
         }
@@ -258,12 +512,19 @@
           }
           deck = data.deck;
           renderAll();
-          setStatus("Saved & synced live to Honor 7X!", "ok");
+          setStatus("Deck saved & synced live to Honor 7X!", "ok");
         } catch (err) {
           setStatus("Save failed: " + err.message, "err");
         }
       }
 
+      document.getElementById("night-thresh").addEventListener("change", (e) => {
+        const val = parseFloat(e.target.value);
+        if (isFinite(val)) updateTheme({ night_lux_threshold: val });
+      });
+      document.getElementById("btn-autohide").addEventListener("click", () => {
+        updateTheme({ auto_hide_controls: theme.auto_hide_controls === false });
+      });
       document.getElementById("add-app").addEventListener("click", () => {
         deck.apps.push({ id: "", label: "NEW APP", app: "Finder" });
         renderAll();
@@ -272,10 +533,13 @@
         deck.urls.push({ id: "", label: "NEW LINK", url: "https://github.com" });
         renderAll();
       });
-      document.getElementById("btn-reload").addEventListener("click", loadDeck);
+      document.getElementById("btn-reload").addEventListener("click", loadAll);
       document.getElementById("btn-save").addEventListener("click", saveDeck);
 
-      loadDeck();
+      renderThemeControls();
+      loadAll();
+      pollDiagnostics();
+      setInterval(pollDiagnostics, 3000);
     })();
   </script>
 </body>

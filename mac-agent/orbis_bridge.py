@@ -24,6 +24,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import plistlib
@@ -77,6 +78,32 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.default.json"
 LOCAL_CONFIG_PATH = Path(__file__).resolve().parent / "config.local.json"
 DEFAULT_DECK_PATH = Path(__file__).resolve().parent / "deck.default.json"
 LOCAL_DECK_PATH = Path(__file__).resolve().parent / "deck.local.json"
+LOCAL_THEME_PATH = Path(__file__).resolve().parent / "ui_prefs.local.json"
+
+DEFAULT_THEME_CONFIG: Dict[str, Any] = {
+    "clock_face": "duo_perimeter",
+    "duo_right": "calendar",
+    "palette": "amber",
+    "night_mode": "auto",
+    "night_lux_threshold": 3.5,
+    "burnin_mesh": "chessboard",
+    "auto_hide_controls": True,
+}
+VALID_CLOCK_FACES = frozenset(
+    {
+        "duo_perimeter",
+        "duo_telemetry",
+        "split_blocks",
+        "neon_tube",
+        "bold_digital",
+        "outline_ambient",
+        "analog_duo",
+    }
+)
+VALID_DUO_RIGHT = frozenset({"calendar", "telemetry", "media"})
+VALID_PALETTES = frozenset({"amber", "lavender", "emerald", "cyan", "coral", "mono"})
+VALID_NIGHT_MODES = frozenset({"auto", "on", "off"})
+VALID_BURNIN_MESH = frozenset({"chessboard", "subtle", "off"})
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -162,6 +189,84 @@ def load_deck_config(local_path: Path = LOCAL_DECK_PATH) -> Dict[str, List[Dict[
             except Exception as exc:
                 LOG.warning("Failed reading %s: %s", candidate, exc)
     return {"apps": [], "urls": [], "quick_actions": []}
+
+
+def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
+    """Validate HUD/Deck appearance & burn-in configuration against strict allowlists."""
+    if not isinstance(raw, dict):
+        return False, "theme_must_be_object"
+
+    merged = dict(DEFAULT_THEME_CONFIG)
+    for k in (
+        "clock_face",
+        "duo_right",
+        "palette",
+        "night_mode",
+        "night_lux_threshold",
+        "burnin_mesh",
+        "auto_hide_controls",
+    ):
+        if k in raw:
+            merged[k] = raw[k]
+
+    clock_face = str(merged.get("clock_face", "")).strip()
+    if clock_face not in VALID_CLOCK_FACES:
+        return False, f"invalid_clock_face:{clock_face}"
+
+    duo_right = str(merged.get("duo_right", "")).strip()
+    if duo_right not in VALID_DUO_RIGHT:
+        return False, f"invalid_duo_right:{duo_right}"
+
+    palette = str(merged.get("palette", "")).strip()
+    if palette not in VALID_PALETTES:
+        return False, f"invalid_palette:{palette}"
+
+    night_mode = str(merged.get("night_mode", "")).strip()
+    if night_mode not in VALID_NIGHT_MODES:
+        return False, f"invalid_night_mode:{night_mode}"
+
+    burnin_mesh = str(merged.get("burnin_mesh", "")).strip()
+    if burnin_mesh not in VALID_BURNIN_MESH:
+        return False, f"invalid_burnin_mesh:{burnin_mesh}"
+
+    raw_thresh = merged.get("night_lux_threshold", 3.5)
+    if isinstance(raw_thresh, bool):
+        return False, "invalid_night_lux_threshold"
+    try:
+        thresh = float(raw_thresh)
+    except (TypeError, ValueError):
+        return False, "invalid_night_lux_threshold"
+    if not math.isfinite(thresh):
+        return False, "invalid_night_lux_threshold"
+    thresh = round(max(0.5, min(50.0, thresh)), 2)
+
+    raw_auto_hide = merged.get("auto_hide_controls", True)
+    if not isinstance(raw_auto_hide, bool):
+        return False, "invalid_auto_hide_controls"
+
+    return True, {
+        "clock_face": clock_face,
+        "duo_right": duo_right,
+        "palette": palette,
+        "night_mode": night_mode,
+        "night_lux_threshold": thresh,
+        "burnin_mesh": burnin_mesh,
+        "auto_hide_controls": raw_auto_hide,
+    }
+
+
+def load_theme_config(local_path: Path = LOCAL_THEME_PATH) -> Dict[str, Any]:
+    if local_path.exists():
+        try:
+            with local_path.open("r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            ok, result = validate_theme_config(parsed)
+            if ok:
+                return result
+            LOG.warning("Invalid theme config in %s (%s); using defaults", local_path, result)
+        except Exception as exc:
+            LOG.warning("Failed reading %s: %s", local_path, exc)
+    return dict(DEFAULT_THEME_CONFIG)
 
 LOG = logging.getLogger("orbis")
 
@@ -667,13 +772,16 @@ class OrbisBridge:
         cfg: Dict[str, Any],
         local_config_path: Path = LOCAL_CONFIG_PATH,
         local_deck_path: Path = LOCAL_DECK_PATH,
+        local_theme_path: Path = LOCAL_THEME_PATH,
     ) -> None:
         self.cfg = cfg
         self.local_config_path = local_config_path
         self.local_deck_path = local_deck_path
+        self.local_theme_path = local_theme_path
         self.deck_config: Dict[str, List[Dict[str, str]]] = load_deck_config(
             self.local_deck_path
         )
+        self.theme_config: Dict[str, Any] = load_theme_config(self.local_theme_path)
         webcam_uses_adb = bool(cfg.get("webcam_uses_adb", True))
         webcam_proc = str(
             cfg.get("webcam_process_name", cfg.get("camo_process_name", "IriunWebcam"))
@@ -1686,6 +1794,53 @@ exit 0
             )
             return
 
+        if method == "POST" and path == "/api/theme":
+            if tier != "wired":
+                await self._send_http(writer, 403, "text/plain", b"Forbidden")
+                return
+            try:
+                content_len = int(headers.get("content-length", "0"))
+            except ValueError:
+                await self._send_http(writer, 400, "text/plain", b"Invalid Content-Length")
+                return
+            if content_len <= 0:
+                await self._send_http(writer, 400, "text/plain", b"Empty Body")
+                return
+            if content_len > 16384:
+                await self._send_http(writer, 413, "text/plain", b"Payload Too Large")
+                return
+            try:
+                raw_body = await asyncio.wait_for(
+                    reader.readexactly(content_len), timeout=5.0
+                )
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                await self._send_http(writer, 400, "text/plain", b"Invalid JSON")
+                return
+
+            ok_t, result_t = validate_theme_config(parsed)
+            if not ok_t:
+                await self._send_http(
+                    writer,
+                    400,
+                    "application/json",
+                    json.dumps({"ok": False, "error": result_t}).encode("utf-8"),
+                )
+                return
+
+            self.theme_config = result_t
+            with self.local_theme_path.open("w", encoding="utf-8") as fh:
+                json.dump(self.theme_config, fh, indent=2)
+                fh.write("\n")
+            await self._broadcast_json({"type": "theme_update", "theme": self.theme_config})
+            await self._send_http(
+                writer,
+                200,
+                "application/json",
+                json.dumps({"ok": True, "theme": self.theme_config}).encode("utf-8"),
+            )
+            return
+
         if method != "GET":
             await self._send_http(writer, 405, "text/plain", b"Method Not Allowed")
             return
@@ -1699,6 +1854,13 @@ exit 0
 
         if path == "/api/deck":
             body = json.dumps(self.deck_config).encode("utf-8")
+            await self._send_http(
+                writer, 200, "application/json", body, extra_headers=extra_headers
+            )
+            return
+
+        if path == "/api/theme":
+            body = json.dumps(self.theme_config).encode("utf-8")
             await self._send_http(
                 writer, 200, "application/json", body, extra_headers=extra_headers
             )
@@ -1772,6 +1934,7 @@ exit 0
                 "type": "hello",
                 "tier": tier,
                 "role": role,
+                "theme": self.theme_config,
                 "capabilities": {
                     "monitor_ddc": tier == "wired" and role == "hud",
                     "deck_actions": True,
@@ -1815,6 +1978,43 @@ exit 0
                         "detail": detail,
                     }
                     await client.send_text(json.dumps(ack, separators=(",", ":")))
+                elif req_type == "set_theme":
+                    if client.tier != "wired":
+                        await client.send_text(
+                            json.dumps(
+                                {
+                                    "type": "ack",
+                                    "action": "set_theme",
+                                    "ok": False,
+                                    "detail": "theme_forbidden",
+                                },
+                                separators=(",", ":"),
+                            )
+                        )
+                        continue
+                    candidate = dict(self.theme_config)
+                    raw_theme = req.get("theme")
+                    if isinstance(raw_theme, dict):
+                        candidate.update(raw_theme)
+                    ok_t, result_t = validate_theme_config(candidate)
+                    if not ok_t:
+                        await client.send_text(
+                            json.dumps(
+                                {
+                                    "type": "ack",
+                                    "action": "set_theme",
+                                    "ok": False,
+                                    "detail": str(result_t),
+                                },
+                                separators=(",", ":"),
+                            )
+                        )
+                        continue
+                    self.theme_config = result_t
+                    with self.local_theme_path.open("w", encoding="utf-8") as fh:
+                        json.dump(self.theme_config, fh, indent=2)
+                        fh.write("\n")
+                    await self._broadcast_json({"type": "theme_update", "theme": self.theme_config})
                 elif req_type == "trackpad":
                     if client.role != "deck" or not self.cfg.get("trackpad_enabled", True):
                         await client.send_text(

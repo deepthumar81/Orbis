@@ -8,69 +8,246 @@
   <title>Orbis</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
-<body>
+<body data-palette="amber" data-clock-face="duo_perimeter" data-duo-right="calendar">
   <div id="burnin-stage" class="stage">
     <div id="pager-track" class="pager-track" aria-label="Orbis Workspace Pages">
-      <!-- HUD / Telemetry Page (Page 0 in HUD mode, Page 3 in Deck mode) -->
+      <!-- HUD Page: 7 StandBy-inspired Clock Faces + Monday-First Calendar & Mac Telemetry -->
       <section class="page page-hud" data-page-key="hud" data-page-title="HUD" data-deck-title="STATS">
-        <main id="layout-grid" class="grid">
-          <section class="col col-primary">
-            <header class="clock-block">
-              <div class="clock-row">
-                <span id="clock-hm" class="clock-hm">--:--</span>
-                <span id="clock-ampm" class="clock-ampm">--</span>
-              </div>
-              <div id="clock-date" class="clock-date">--- · --- -- · ----</div>
-            </header>
+        <div id="hud-face-stage" class="hud-face-stage">
 
-            <section class="telemetry-panel" aria-label="Mac System Telemetry">
-              <div class="metric-row">
-                <div class="metric-head">
-                  <span class="metric-label">CPU</span>
-                  <span id="stat-cpu" class="metric-val">--%</span>
-                </div>
-                <div class="bar-track"><div id="bar-cpu" class="bar-fill bar-cpu"></div></div>
-              </div>
-
-              <div class="metric-row">
-                <div class="metric-head">
-                  <span class="metric-label">RAM</span>
-                  <span id="stat-ram" class="metric-val">-- / -- GB</span>
-                </div>
-                <div class="bar-track"><div id="bar-ram" class="bar-fill bar-ram"></div></div>
-              </div>
-
-              <div class="metric-split">
-                <div class="mini-metric">
-                  <span class="metric-label">NET</span>
-                  <span id="stat-net" class="metric-val-sm">↓0K ↑0K</span>
-                </div>
-                <div class="mini-metric">
-                  <span class="metric-label">APP</span>
-                  <span id="stat-app" class="metric-val-sm">--</span>
+          <!-- Face 1: Perimeter Seconds Ring + Switchable Duo Widget -->
+          <div class="face-view face-duo-perimeter" data-face="duo_perimeter">
+            <div class="duo-grid">
+              <div class="duo-slot duo-left">
+                <div class="perimeter-card">
+                  <svg id="perimeter-svg" class="perimeter-svg" viewBox="0 0 240 240" aria-hidden="true"></svg>
+                  <div class="perimeter-inner">
+                    <div class="peri-date">
+                      <span class="peri-dow js-day-short">FRI</span>
+                      <span class="peri-day js-day-num">18</span>
+                    </div>
+                    <div class="peri-time js-clock-compact">9:42</div>
+                  </div>
                 </div>
               </div>
-
-              <div class="media-line">
-                <span id="media-dot" class="status-dot" aria-hidden="true"></span>
-                <span id="media-text" class="media-text">MEDIA STANDBY</span>
+              <div class="duo-slot duo-right">
+                <div class="duo-widget duo-w-calendar">
+                  <div class="hud-calendar">
+                    <div class="cal-header"><span class="cal-title js-cal-title">--- ----</span></div>
+                    <div class="cal-weekdays" aria-hidden="true">
+                      <span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span class="wknd">S</span><span class="wknd">S</span>
+                    </div>
+                    <div class="cal-days js-cal-days" role="grid" aria-label="Month Calendar"></div>
+                  </div>
+                </div>
+                <div class="duo-widget duo-w-telemetry hidden">
+                  <div class="telemetry-card">
+                    <div class="telemetry-head">
+                      <span class="deck-title">MAC TELEMETRY</span>
+                      <span class="deck-meta js-stat-app">--</span>
+                    </div>
+                    <div class="metric-row">
+                      <div class="metric-head"><span class="metric-label">CPU</span><span class="metric-val js-stat-cpu">--%</span></div>
+                      <div class="bar-track"><div class="bar-fill bar-cpu js-bar-cpu"></div></div>
+                    </div>
+                    <div class="metric-row">
+                      <div class="metric-head"><span class="metric-label">RAM</span><span class="metric-val js-stat-ram">-- / -- GB</span></div>
+                      <div class="bar-track"><div class="bar-fill bar-ram js-bar-ram"></div></div>
+                    </div>
+                    <div class="metric-split">
+                      <div class="mini-metric">
+                        <span class="metric-label">NET</span>
+                        <span class="metric-val-sm js-stat-net">↓0K ↑0K</span>
+                      </div>
+                      <div class="mini-metric">
+                        <span class="metric-label">LOAD</span>
+                        <span class="metric-val-sm js-stat-load">--</span>
+                      </div>
+                    </div>
+                    <div class="media-line">
+                      <span class="status-dot js-media-dot" aria-hidden="true"></span>
+                      <span class="media-text js-media-text">MEDIA STANDBY</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="duo-widget duo-w-media hidden">
+                  <div class="media-hero-card">
+                    <span class="deck-title">NOW PLAYING</span>
+                    <div class="media-hero-title js-media-title">MEDIA STANDBY</div>
+                    <div class="media-hero-artist js-media-artist">Mac Audio Output</div>
+                    <div class="media-hero-state">
+                      <span class="status-dot js-media-dot" aria-hidden="true"></span>
+                      <span class="metric-label js-media-state-label">IDLE</span>
+                    </div>
+                  </div>
+                </div>
               </div>
-            </section>
-          </section>
-
-          <section class="col col-secondary">
-            <div id="hud-calendar" class="hud-calendar">
-              <div class="cal-header">
-                <span id="cal-title" class="cal-title">--- ----</span>
-              </div>
-              <div class="cal-weekdays" aria-hidden="true">
-                <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span>
-              </div>
-              <div id="cal-days" class="cal-days" role="grid" aria-label="Month Calendar"></div>
             </div>
-            <div id="deck-bat-hint" class="deck-hint hidden"></div>
-          </section>
-        </main>
+          </div>
+
+          <!-- Face 2: Studio Telemetry + Monday-First Calendar Duo -->
+          <div class="face-view face-duo-telemetry hidden" data-face="duo_telemetry">
+            <div class="duo-grid">
+              <div class="duo-slot duo-left col-primary">
+                <header class="clock-block">
+                  <div class="clock-row">
+                    <span class="clock-hm js-clock-hm">--:--</span>
+                    <span class="clock-ampm js-clock-ampm">--</span>
+                  </div>
+                  <div class="clock-date js-clock-date">--- · --- -- · ----</div>
+                </header>
+                <section class="telemetry-panel" aria-label="Mac System Telemetry">
+                  <div class="metric-row">
+                    <div class="metric-head">
+                      <span class="metric-label">CPU</span>
+                      <span class="metric-val js-stat-cpu">--%</span>
+                    </div>
+                    <div class="bar-track"><div class="bar-fill bar-cpu js-bar-cpu"></div></div>
+                  </div>
+                  <div class="metric-row">
+                    <div class="metric-head">
+                      <span class="metric-label">RAM</span>
+                      <span class="metric-val js-stat-ram">-- / -- GB</span>
+                    </div>
+                    <div class="bar-track"><div class="bar-fill bar-ram js-bar-ram"></div></div>
+                  </div>
+                  <div class="metric-split">
+                    <div class="mini-metric">
+                      <span class="metric-label">NET</span>
+                      <span class="metric-val-sm js-stat-net">↓0K ↑0K</span>
+                    </div>
+                    <div class="mini-metric">
+                      <span class="metric-label">APP</span>
+                      <span class="metric-val-sm js-stat-app">--</span>
+                    </div>
+                  </div>
+                  <div class="media-line">
+                    <span class="status-dot js-media-dot" aria-hidden="true"></span>
+                    <span class="media-text js-media-text">MEDIA STANDBY</span>
+                  </div>
+                </section>
+              </div>
+              <div class="duo-slot duo-right">
+                <div class="hud-calendar">
+                  <div class="cal-header"><span class="cal-title js-cal-title">--- ----</span></div>
+                  <div class="cal-weekdays" aria-hidden="true">
+                    <span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span class="wknd">S</span><span class="wknd">S</span>
+                  </div>
+                  <div class="cal-days js-cal-days" role="grid" aria-label="Month Calendar"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Face 3: 4-Column Giant Cropped Split Clock (0 9 4 2) -->
+          <div class="face-view face-split-blocks hidden" data-face="split_blocks">
+            <div class="split-cols">
+              <div class="split-col"><span id="split-d0" class="split-digit">0</span></div>
+              <div class="split-col split-alt"><span id="split-d1" class="split-digit">9</span></div>
+              <div class="split-col"><span id="split-d2" class="split-digit">4</span></div>
+              <div class="split-col split-alt"><span id="split-d3" class="split-digit">2</span></div>
+            </div>
+            <div class="split-date-badge js-clock-date">FRI · DEC 18 · 2026</div>
+          </div>
+
+          <!-- Face 4: Glowing Neon Tube Clock -->
+          <div class="face-view face-neon-tube hidden" data-face="neon_tube">
+            <div class="neon-backdrop">
+              <div class="neon-time js-clock-compact">9:42</div>
+              <div class="neon-date js-clock-date">FRI · DEC 18 · 2026</div>
+            </div>
+          </div>
+
+          <!-- Face 5: Edge-to-Edge Soft Bold Digital -->
+          <div class="face-view face-bold-digital hidden" data-face="bold_digital">
+            <div class="bold-backdrop">
+              <div class="bold-time js-clock-compact">9:42</div>
+              <div class="bold-meta-row">
+                <span class="bold-date js-clock-date">FRI · DEC 18 · 2026</span>
+                <span class="bold-media js-media-text">MEDIA STANDBY</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Face 6: Low-Pixel Outline Ambient Clock -->
+          <div class="face-view face-outline-ambient hidden" data-face="outline_ambient">
+            <div class="outline-backdrop">
+              <div class="outline-time js-clock-compact">9:42</div>
+              <div class="outline-sub">
+                <span class="outline-date js-clock-date">FRI · DEC 18 · 2026</span>
+                <span class="sep">·</span>
+                <span class="outline-app js-stat-app">--</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Face 7: Minimalist Analog Clock + Switchable Duo Widget -->
+          <div class="face-view face-analog-duo hidden" data-face="analog_duo">
+            <div class="duo-grid">
+              <div class="duo-slot duo-left">
+                <div class="analog-wrap">
+                  <svg id="analog-svg" class="analog-svg" viewBox="0 0 220 220" aria-label="Analog Clock"></svg>
+                </div>
+              </div>
+              <div class="duo-slot duo-right">
+                <div class="duo-widget duo-w-calendar">
+                  <div class="hud-calendar">
+                    <div class="cal-header"><span class="cal-title js-cal-title">--- ----</span></div>
+                    <div class="cal-weekdays" aria-hidden="true">
+                      <span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span class="wknd">S</span><span class="wknd">S</span>
+                    </div>
+                    <div class="cal-days js-cal-days" role="grid" aria-label="Month Calendar"></div>
+                  </div>
+                </div>
+                <div class="duo-widget duo-w-telemetry hidden">
+                  <div class="telemetry-card">
+                    <div class="telemetry-head">
+                      <span class="deck-title">MAC TELEMETRY</span>
+                      <span class="deck-meta js-stat-app">--</span>
+                    </div>
+                    <div class="metric-row">
+                      <div class="metric-head"><span class="metric-label">CPU</span><span class="metric-val js-stat-cpu">--%</span></div>
+                      <div class="bar-track"><div class="bar-fill bar-cpu js-bar-cpu"></div></div>
+                    </div>
+                    <div class="metric-row">
+                      <div class="metric-head"><span class="metric-label">RAM</span><span class="metric-val js-stat-ram">-- / -- GB</span></div>
+                      <div class="bar-track"><div class="bar-fill bar-ram js-bar-ram"></div></div>
+                    </div>
+                    <div class="metric-split">
+                      <div class="mini-metric">
+                        <span class="metric-label">NET</span>
+                        <span class="metric-val-sm js-stat-net">↓0K ↑0K</span>
+                      </div>
+                      <div class="mini-metric">
+                        <span class="metric-label">LOAD</span>
+                        <span class="metric-val-sm js-stat-load">--</span>
+                      </div>
+                    </div>
+                    <div class="media-line">
+                      <span class="status-dot js-media-dot" aria-hidden="true"></span>
+                      <span class="media-text js-media-text">MEDIA STANDBY</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="duo-widget duo-w-media hidden">
+                  <div class="media-hero-card">
+                    <span class="deck-title">NOW PLAYING</span>
+                    <div class="media-hero-title js-media-title">MEDIA STANDBY</div>
+                    <div class="media-hero-artist js-media-artist">Mac Audio Output</div>
+                    <div class="media-hero-state">
+                      <span class="status-dot js-media-dot" aria-hidden="true"></span>
+                      <span class="metric-label js-media-state-label">IDLE</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right-edge vertical face rail + subtle toast (auto-hides in HUD mode) -->
+          <div id="face-rail" class="face-rail auto-chrome" aria-hidden="true"></div>
+          <div id="face-toast" class="face-toast hidden"></div>
+        </div>
       </section>
 
       <!-- Wired Monitor DDC/CI Page (Moto G31 Tier 1 ONLY; hidden on LAN) -->
@@ -96,56 +273,16 @@
           </div>
 
           <div class="deck-grid-4">
-            <button class="ctrl-btn" data-action="monitor_volume_down" type="button">MON VOL −</button>
-            <button class="ctrl-btn" data-action="monitor_volume_up" type="button">MON VOL +</button>
-            <button class="ctrl-btn" data-action="monitor_mute" type="button">MON MUTE</button>
+            <button class="ctrl-btn" data-action="monitor_volume_down" type="button">VOL −</button>
+            <button class="ctrl-btn" data-action="monitor_volume_up" type="button">VOL +</button>
+            <button class="ctrl-btn" data-action="monitor_mute" type="button">MUTE</button>
             <button class="ctrl-btn" data-action="monitor_preset_cycle" type="button">PRESET</button>
           </div>
 
           <div class="split-ack-row">
-            <button class="ctrl-btn ctrl-warn standby-wide" data-action="monitor_standby" data-confirm="CONFIRM STANDBY?" type="button">STANDBY</button>
-            <div id="mon-ack" class="ack-pill">READY</div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Focus & System Power Page (HUD mode Page 2) -->
-      <section class="page page-focus" data-page-key="focus" data-page-title="FOCUS">
-        <div class="focus-grid">
-          <div class="focus-card">
-            <div class="deck-head">
-              <span class="deck-title">POMODORO FOCUS</span>
-              <span id="pomo-hud-state" class="deck-meta">READY</span>
-            </div>
-            <div id="pomo-hud-time" class="pomo-clock">25:00</div>
-            <div class="deck-grid-4">
-              <button class="ctrl-btn" data-pomo="toggle" type="button">START</button>
-              <button class="ctrl-btn" data-pomo="work" type="button">25M</button>
-              <button class="ctrl-btn" data-pomo="break" type="button">5M</button>
-              <button class="ctrl-btn" data-pomo="reset" type="button">RESET</button>
-            </div>
-          </div>
-
-          <div class="focus-card">
-            <div class="deck-head">
-              <span class="deck-title">HOST & POWER</span>
-              <span id="focus-ack" class="deck-meta">PASSIVE</span>
-            </div>
-            <div class="focus-stats">
-              <div class="focus-stat-row">
-                <span class="metric-label">LOAD AVG</span>
-                <span id="stat-load" class="metric-val-sm">-- · -- · --</span>
-              </div>
-              <div class="focus-stat-row">
-                <span class="metric-label">BATTERY BYPASS</span>
-                <span id="focus-bat" class="metric-val-sm">--</span>
-              </div>
-              <div class="focus-stat-row">
-                <span class="metric-label">AMBIENT LUX / BRT</span>
-                <span id="focus-lux" class="metric-val-sm">--</span>
-              </div>
-            </div>
-            <button class="ctrl-btn ctrl-warn" data-action="sleep_display" data-confirm="CONFIRM SLEEP?" type="button">MAC DISPLAY SLEEP</button>
+            <button class="ctrl-btn ctrl-warn" data-action="monitor_standby" data-confirm="CONFIRM STANDBY?" type="button">MONITOR STANDBY</button>
+            <button class="ctrl-btn ctrl-warn" data-action="sleep_display" data-confirm="SLEEP MAC?" type="button">MAC SLEEP</button>
+            <span id="mon-ack" class="ack-pill">READY</span>
           </div>
         </div>
       </section>
@@ -171,17 +308,17 @@
           <div class="deck-section">
             <div class="deck-head">
               <span class="deck-title">MAC APPS</span>
-              <span id="deck-app-now" class="deck-meta">ACTIVE: --</span>
+              <span id="deck-app-now" class="deck-meta js-stat-app">ACTIVE: --</span>
             </div>
             <div id="deck-apps-grid" class="deck-grid-4"></div>
           </div>
         </div>
       </section>
 
-      <!-- Deck Page 1: Workspace URLs, Quick Functions & Pomodoro (?mode=deck) -->
+      <!-- Deck Page 1: Workspace URLs & Quick Functions (?mode=deck, Pomodoro removed) -->
       <section class="page page-shortcuts hidden" data-page-key="shortcuts" data-page-title="SHORTCUTS">
         <div class="panel-col">
-          <div class="deck-two-col">
+          <div class="deck-two-col shortcuts-tall">
             <div class="deck-section">
               <div class="deck-head">
                 <span class="deck-title">WORKSPACES & URLS</span>
@@ -194,18 +331,6 @@
                 <span id="short-ack" class="deck-meta">READY</span>
               </div>
               <div id="deck-quick-grid" class="deck-grid-2"></div>
-            </div>
-          </div>
-
-          <div class="pomo-strip">
-            <span class="deck-title">POMODORO</span>
-            <span id="pomo-deck-time" class="pomo-strip-time">25:00</span>
-            <span id="pomo-deck-state" class="deck-meta">READY</span>
-            <div class="pomo-strip-btns">
-              <button class="ctrl-btn ctrl-sm" data-pomo="toggle" type="button">START</button>
-              <button class="ctrl-btn ctrl-sm" data-pomo="work" type="button">25M</button>
-              <button class="ctrl-btn ctrl-sm" data-pomo="break" type="button">5M</button>
-              <button class="ctrl-btn ctrl-sm" data-pomo="reset" type="button">RST</button>
             </div>
           </div>
         </div>
@@ -238,19 +363,23 @@
       </section>
     </div>
 
-    <!-- Bottom Studio Instrument Footer with Page Dot Switcher -->
-    <footer class="status-bar">
+    <!-- Alert-Only Health Pill for Moto HUD (hidden whenever system health is normal) -->
+    <div id="hud-alert-pill" class="hud-alert-pill hidden" role="status"></div>
+
+    <!-- Floating Auto-Hide Switcher Pill for Moto HUD (hidden until tap or MONITOR page) -->
+    <nav id="hud-floating-nav" class="hud-floating-nav auto-chrome hidden" aria-label="HUD Page Switcher"></nav>
+
+    <!-- Bottom Footer (Visible in Deck Mode; hidden in Moto HUD for full-screen clarity) -->
+    <footer id="deck-footer" class="status-bar deck-only-footer">
       <div class="status-left">
         <span id="bat-dot" class="status-dot dot-ok" aria-hidden="true"></span>
-        <span id="phone-status">BAT --%</span>
+        <span id="phone-status">DECK --%</span>
       </div>
 
       <nav id="pager-nav" class="pager-nav" aria-label="Page Switcher"></nav>
 
       <div class="status-right">
-        <span id="lux-status">AUTO BRT</span>
-        <span id="camo-sep" class="sep hud-only">|</span>
-        <span id="camo-status" class="hud-only">CAM READY</span>
+        <span id="lux-status">BRT --%</span>
         <span class="sep">|</span>
         <span id="ws-status">CONNECTING</span>
       </div>
