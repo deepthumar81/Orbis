@@ -23,7 +23,15 @@ else
   echo "Orbis bridge is not running via .orbis.pid."
 fi
 
-if command -v adb >/dev/null 2>&1 && adb devices | grep -q $'\tdevice$'; then
-  adb reverse --remove "tcp:${PORT}" >/dev/null 2>&1 || true
-  echo "Cleared USB adb reverse for tcp:${PORT}."
+ADB_BIN="adb"
+if [[ -x "/Applications/IriunWebcam.app/Contents/MacOS/adb" ]]; then
+  ADB_BIN="/Applications/IriunWebcam.app/Contents/MacOS/adb"
+fi
+
+if command -v "$ADB_BIN" >/dev/null 2>&1 || [[ -x "$ADB_BIN" ]]; then
+  while IFS= read -r SER; do
+    [[ -n "$SER" ]] || continue
+    "$ADB_BIN" -s "$SER" reverse --remove "tcp:${PORT}" >/dev/null 2>&1 || true
+    echo "Cleared USB adb reverse [$SER] for tcp:${PORT}."
+  done <<< "$("$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')"
 fi

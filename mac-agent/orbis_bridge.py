@@ -32,7 +32,18 @@ import struct
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from ddc_controller import (
+    DDCController,
+    INPUT_DP,
+    INPUT_HDMI1,
+    INPUT_HDMI2,
+    INPUT_USBC,
+    VCP_AUDIO_VOLUME,
+    VCP_BRIGHTNESS,
+    VCP_CONTRAST,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 UI_DIR = (ROOT_DIR / "ui").resolve()
@@ -302,13 +313,19 @@ class MacTelemetry:
 
         return (sys_awake and not locked and not display_asleep), locked, display_asleep
 
-    async def read_phone_battery(self, interval: float) -> Dict[str, Any]:
+    async def read_phone_battery(
+        self, interval: float, serial: Optional[str] = None
+    ) -> Dict[str, Any]:
         now = time.monotonic()
         if now - self._last_phone_poll < interval:
             return self.phone_state
         self._last_phone_poll = now
 
-        rc, out, _ = await run_cmd(self.adb_bin, "shell", "dumpsys", "battery", timeout=2.5)
+        cmd = [self.adb_bin]
+        if serial:
+            cmd.extend(["-s", serial])
+        cmd.extend(["shell", "dumpsys", "battery"])
+        rc, out, _ = await run_cmd(*cmd, timeout=2.5)
         if rc != 0 or "level:" not in out:
             self.phone_state = {
                 "connected": False,
@@ -439,95 +456,186 @@ class WSClient:
         return None
 
 
+def resolve_adb_bin(configured: str) -> str:
+    """Resolve adb binary; prefer Iriun's bundled adb when installed to share port 5037 cleanly."""
+    if configured and configured != "auto":
+        return shutil.which(configured) or configured
+    iriun_adb = Path("/Applications/IriunWebcam.app/Contents/MacOS/adb")
+    if iriun_adb.is_file() and os.access(iriun_adb, os.X_OK):
+        return str(iriun_adb)
+    return shutil.which("adb") or "adb"
+
+
 class OrbisBridge:
     def __init__(self, cfg: Dict[str, Any]) -> None:
         self.cfg = cfg
-        self.adb_bin = shutil.which(cfg.get("adb_path", "adb")) or cfg.get("adb_path", "adb")
+        self.adb_bin = resolve_adb_bin(str(cfg.get("adb_path", "auto")))
         self.allowed_actions: Set[str] = set(cfg.get("allowed_actions", []))
         self.telemetry = MacTelemetry(self.adb_bin)
+        self.ddc_enabled = bool(cfg.get("ddc_enabled", True))
+        self.ddc: Optional[DDCController] = (
+            DDCController(cache_ttl_sec=float(cfg.get("ddc_cache_ttl_sec", 30.0)))
+            if self.ddc_enabled
+            else None
+        )
+        self._ddc_lock = asyncio.Lock()
+        self.monitor_state: Dict[str, Any] = {"available": False}
         self.clients: Set[WSClient] = set()
         self.latest_payload: Dict[str, Any] = {}
         self._last_awake: Optional[bool] = None
-        self._last_camo_active: Optional[bool] = None
-        self._last_adb_device_present = False
+        self._last_webcam_active: Optional[bool] = None
+        self._connected_serials: List[str] = []
+        self._reversed_serials: Set[str] = set()
+        self._hud_serial: Optional[str] = None
+        self._deck_serial: Optional[str] = None
         self._stop_event = asyncio.Event()
         self._shutdown_by_sigterm = False
 
-    async def _launch_android_component(self, component: str) -> bool:
-        if not component:
-            return False
-        rc, _, err = await run_cmd(
-            self.adb_bin, "shell", "am", "start", "-n", component, timeout=3.0
-        )
-        if rc != 0:
-            LOG.warning("Failed to launch %s: %s", component, err.strip())
-            return False
-        return True
+    def _adb_cmd(self, serial: Optional[str], *args: str) -> List[str]:
+        cmd = [self.adb_bin]
+        if serial:
+            cmd.extend(["-s", serial])
+        cmd.extend(args)
+        return cmd
 
-    async def ensure_adb_reverse(self, awake: bool, camo_active: bool) -> bool:
-        if camo_active or not self.cfg.get("auto_adb_reverse", True):
-            return False
-        port = int(self.cfg["port"])
+    async def _list_authorized_serials(self) -> List[str]:
         rc, out, _ = await run_cmd(self.adb_bin, "devices", timeout=2.5)
         if rc != 0:
-            self._last_adb_device_present = False
+            return []
+        serials: List[str] = []
+        for ln in out.splitlines()[1:]:
+            parts = ln.strip().split()
+            if len(parts) >= 2 and parts[1] == "device":
+                serials.append(parts[0])
+        return serials
+
+    def _resolve_roles(self, serials: List[str]) -> Tuple[Optional[str], Optional[str]]:
+        if not serials:
+            return None, None
+        cfg_hud = str(self.cfg.get("hud_serial", "")).strip()
+        cfg_deck = str(self.cfg.get("deck_serial", "")).strip()
+
+        hud = cfg_hud if cfg_hud in serials else None
+        deck = cfg_deck if cfg_deck in serials else None
+
+        if hud is None:
+            for s in serials:
+                if s != deck:
+                    hud = s
+                    break
+        if deck is None and len(serials) > 1:
+            for s in serials:
+                if s != hud:
+                    deck = s
+                    break
+        return hud, deck
+
+    async def _launch_android_component(
+        self, component: str, serial: Optional[str] = None, mode: Optional[str] = None
+    ) -> bool:
+        if not component:
             return False
-        has_device = any(
-            "\tdevice" in ln for ln in out.splitlines()[1:] if ln.strip()
-        )
-        if not has_device:
-            self._last_adb_device_present = False
-            return False
-        if not self._last_adb_device_present:
-            rc_rev, _, err_rev = await run_cmd(
-                self.adb_bin, "reverse", f"tcp:{port}", f"tcp:{port}", timeout=2.5
-            )
-            if rc_rev == 0:
-                LOG.info("USB adb reverse active: tcp:%d -> tcp:%d", port, port)
-                self._last_adb_device_present = True
-                # Auto-wake & launch Orbis on fresh USB connect / Mac boot (unless Camo is active)
-                if awake and self.cfg.get("auto_launch_on_connect", True):
-                    await run_cmd(self.adb_bin, "shell", "input", "keyevent", "224", timeout=2.5)
-                    orbis_comp = str(self.cfg.get("orbis_android_component", ""))
-                    if await self._launch_android_component(orbis_comp):
-                        LOG.info("Auto-launched Orbis on newly connected Android device")
-                return True
-            LOG.warning("adb reverse failed: %s", err_rev.strip())
+        args = ["shell", "am", "start", "-n", component]
+        if mode:
+            args.extend(["--es", "mode", mode])
+        rc, _, err = await run_cmd(*self._adb_cmd(serial, *args), timeout=3.0)
+        if rc != 0:
+            LOG.warning("Failed to launch %s (%s): %s", component, serial or "default", err.strip())
             return False
         return True
 
-    async def sync_camo_mode(self, camo_active: bool, awake: bool) -> None:
-        if not self.cfg.get("auto_switch_camo", True):
-            return
-        if self._last_camo_active is None:
-            self._last_camo_active = camo_active
-            if camo_active:
-                LOG.info("Camo Studio already running at startup -> releasing ADB server for USBKit")
-                await run_cmd(self.adb_bin, "kill-server", timeout=2.5)
-                self._last_adb_device_present = False
-            return
-        if camo_active == self._last_camo_active:
-            return
-        self._last_camo_active = camo_active
+    async def ensure_adb_reverse(self, awake: bool, webcam_active: bool) -> bool:
+        webcam_uses_adb = bool(self.cfg.get("webcam_uses_adb", True))
+        if (webcam_active and not webcam_uses_adb) or not self.cfg.get("auto_adb_reverse", True):
+            return False
 
-        if camo_active:
-            camo_comp = str(self.cfg.get("camo_android_component", ""))
-            if self._last_adb_device_present:
-                LOG.info("Camo Studio opened on Mac -> launching %s and releasing USB ADB lock", camo_comp)
-                await run_cmd(self.adb_bin, "shell", "input", "keyevent", "224", timeout=2.5)
-                await self._launch_android_component(camo_comp)
+        serials = await self._list_authorized_serials()
+        self._connected_serials = serials
+        if not serials:
+            self._reversed_serials.clear()
+            self._hud_serial = None
+            self._deck_serial = None
+            return False
+
+        self._reversed_serials &= set(serials)
+        self._hud_serial, self._deck_serial = self._resolve_roles(serials)
+        port = int(self.cfg["port"])
+
+        for ser in serials:
+            if ser in self._reversed_serials:
+                continue
+            rc_rev, _, err_rev = await run_cmd(
+                *self._adb_cmd(ser, "reverse", f"tcp:{port}", f"tcp:{port}"), timeout=2.5
+            )
+            if rc_rev == 0:
+                LOG.info("USB adb reverse active [%s]: tcp:%d -> tcp:%d", ser, port, port)
+                self._reversed_serials.add(ser)
+                if awake and self.cfg.get("auto_launch_on_connect", True):
+                    is_deck = ser == self._deck_serial
+                    if is_deck or not webcam_active:
+                        await run_cmd(*self._adb_cmd(ser, "shell", "input", "keyevent", "224"), timeout=2.5)
+                        orbis_comp = str(self.cfg.get("orbis_android_component", ""))
+                        mode = "deck" if is_deck else "hud"
+                        if await self._launch_android_component(orbis_comp, serial=ser, mode=mode):
+                            LOG.info("Auto-launched Orbis (%s) on %s", mode, ser)
             else:
-                LOG.info("Camo Studio opened on Mac -> releasing USB ADB lock")
-            # Release macOS exclusive USB interface lock so Camo's USBKit.framework can claim the phone
-            await run_cmd(self.adb_bin, "kill-server", timeout=2.5)
-            self._last_adb_device_present = False
-        else:
-            LOG.info("Camo Studio closed on Mac -> reclaiming ADB and returning phone to Orbis")
-            await asyncio.sleep(2.0)
-            self._last_adb_device_present = False
-            await self.ensure_adb_reverse(awake=awake, camo_active=False)
+                LOG.warning("adb reverse failed [%s]: %s", ser, err_rev.strip())
 
-    async def sync_phone_screen(self, awake: bool, camo_active: bool) -> None:
+        return bool(self._reversed_serials)
+
+    async def sync_webcam_mode(self, webcam_active: bool, awake: bool) -> None:
+        if not self.cfg.get("auto_switch_webcam", self.cfg.get("auto_switch_camo", True)):
+            return
+        webcam_uses_adb = bool(self.cfg.get("webcam_uses_adb", True))
+        webcam_proc = str(self.cfg.get("webcam_process_name", self.cfg.get("camo_process_name", "IriunWebcam")))
+        webcam_comp = str(
+            self.cfg.get("webcam_android_component", self.cfg.get("camo_android_component", ""))
+        )
+
+        if self._last_webcam_active is None:
+            self._last_webcam_active = webcam_active
+            if webcam_active and not webcam_uses_adb:
+                LOG.info("%s already running at startup -> releasing ADB server", webcam_proc)
+                await run_cmd(self.adb_bin, "kill-server", timeout=2.5)
+                self._reversed_serials.clear()
+            return
+        if webcam_active == self._last_webcam_active:
+            return
+        self._last_webcam_active = webcam_active
+
+        hud_ser = self._hud_serial
+        if webcam_active:
+            if webcam_uses_adb:
+                LOG.info("%s opened on Mac -> waiting 2s for ADB init, then switching HUD (%s) to %s", webcam_proc, hud_ser or "default", webcam_comp)
+                await asyncio.sleep(2.0)
+                if hud_ser or not self._connected_serials:
+                    await run_cmd(*self._adb_cmd(hud_ser, "shell", "input", "keyevent", "224"), timeout=2.5)
+                    await run_cmd(*self._adb_cmd(hud_ser, "shell", "wm", "dismiss-keyguard"), timeout=2.0)
+                    await self._launch_android_component(webcam_comp, serial=hud_ser)
+                self._reversed_serials.clear()
+                await self.ensure_adb_reverse(awake=awake, webcam_active=True)
+            else:
+                if hud_ser and hud_ser in self._reversed_serials:
+                    LOG.info("%s opened on Mac -> switching HUD (%s) to %s", webcam_proc, hud_ser, webcam_comp)
+                    await run_cmd(*self._adb_cmd(hud_ser, "shell", "input", "keyevent", "224"), timeout=2.5)
+                    await run_cmd(*self._adb_cmd(hud_ser, "shell", "wm", "dismiss-keyguard"), timeout=2.0)
+                    await self._launch_android_component(webcam_comp, serial=hud_ser)
+                LOG.info("Releasing USB ADB server for non-ADB webcam (%s)", webcam_proc)
+                await run_cmd(self.adb_bin, "kill-server", timeout=2.5)
+                self._reversed_serials.clear()
+        else:
+            LOG.info("%s closed on Mac -> returning HUD to Orbis", webcam_proc)
+            await asyncio.sleep(2.5)
+            self._reversed_serials.clear()
+            await self.ensure_adb_reverse(awake=awake, webcam_active=False)
+            if not self._reversed_serials:
+                await asyncio.sleep(1.5)
+                await self.ensure_adb_reverse(awake=awake, webcam_active=False)
+            if awake and self._hud_serial:
+                orbis_comp = str(self.cfg.get("orbis_android_component", ""))
+                await self._launch_android_component(orbis_comp, serial=self._hud_serial, mode="hud")
+
+    async def sync_phone_screen(self, awake: bool, webcam_active: bool) -> None:
         if not self.cfg.get("sleep_sync", True):
             return
         if self._last_awake is None:
@@ -537,48 +645,69 @@ class OrbisBridge:
             return
         self._last_awake = awake
 
-        # Never fight Camo while the user is actively running Camo Studio
-        if camo_active:
+        targets = list(self._connected_serials)
+        if not targets:
             return
 
         if not awake:
-            LOG.info("Mac display asleep/locked -> turning Android screen OFF (keyevent 223)")
-            await run_cmd(self.adb_bin, "shell", "input", "keyevent", "223", timeout=2.5)
+            LOG.info("Mac display asleep/locked -> turning connected Android screens OFF (keyevent 223)")
+            for ser in targets:
+                if webcam_active and ser == self._hud_serial:
+                    continue
+                await run_cmd(*self._adb_cmd(ser, "shell", "input", "keyevent", "223"), timeout=2.5)
         else:
-            LOG.info("Mac awake/unlocked -> waking Android screen (keyevent 224)")
-            self._last_adb_device_present = False
-            await self.ensure_adb_reverse(awake=True, camo_active=False)
-            await run_cmd(self.adb_bin, "shell", "input", "keyevent", "224", timeout=2.5)
+            LOG.info("Mac awake/unlocked -> waking connected Android screens (keyevent 224)")
+            self._reversed_serials.clear()
+            await self.ensure_adb_reverse(awake=True, webcam_active=webcam_active)
             orbis_comp = str(self.cfg.get("orbis_android_component", ""))
-            await self._launch_android_component(orbis_comp)
+            for ser in targets:
+                if webcam_active and ser == self._hud_serial:
+                    continue
+                await run_cmd(*self._adb_cmd(ser, "shell", "input", "keyevent", "224"), timeout=2.5)
+                mode = "deck" if ser == self._deck_serial else "hud"
+                await self._launch_android_component(orbis_comp, serial=ser, mode=mode)
+
+    async def read_monitor_cached(self, force: bool = False) -> Dict[str, Any]:
+        if self.ddc is None:
+            return {"available": False}
+        async with self._ddc_lock:
+            self.monitor_state = await asyncio.to_thread(self.ddc.read_state, force)
+        return self.monitor_state
 
     async def collect_snapshot(self) -> Dict[str, Any]:
-        camo_proc = str(self.cfg.get("camo_process_name", "Camo Studio"))
+        webcam_proc = str(
+            self.cfg.get("webcam_process_name", self.cfg.get("camo_process_name", "IriunWebcam"))
+        )
+        webcam_uses_adb = bool(self.cfg.get("webcam_uses_adb", True))
         cpu_task = self.telemetry.read_cpu()
         ram_task = self.telemetry.read_ram()
         net_task = self.telemetry.read_net()
         app_task = self.telemetry.read_active_app()
         media_task = self.telemetry.read_now_playing()
         awake_task = self.telemetry.read_mac_awake()
-        camo_task = self.telemetry.is_process_running(camo_proc)
+        webcam_task = self.telemetry.is_process_running(webcam_proc)
 
-        (cpu_pct, load_avg), ram, net, active_app, media, (awake, locked, disp_asleep), camo_active = (
+        (cpu_pct, load_avg), ram, net, active_app, media, (awake, locked, disp_asleep), webcam_active = (
             await asyncio.gather(
-                cpu_task, ram_task, net_task, app_task, media_task, awake_task, camo_task
+                cpu_task, ram_task, net_task, app_task, media_task, awake_task, webcam_task
             )
         )
 
-        # Handle Camo USB handoff FIRST; never invoke adb while Camo Studio holds USBKit
-        await self.sync_camo_mode(camo_active=camo_active, awake=awake)
-        if not camo_active:
-            await self.ensure_adb_reverse(awake=awake, camo_active=False)
-            await self.sync_phone_screen(awake=awake, camo_active=False)
+        # Handle webcam handoff first; allow shared ADB when webcam_uses_adb=true (e.g. Iriun)
+        await self.sync_webcam_mode(webcam_active=webcam_active, awake=awake)
+        adb_allowed = (not webcam_active) or webcam_uses_adb
+        if adb_allowed:
+            await self.ensure_adb_reverse(awake=awake, webcam_active=webcam_active)
+            await self.sync_phone_screen(awake=awake, webcam_active=webcam_active)
 
         phone = self.telemetry.phone_state
-        if not camo_active and self.cfg.get("read_phone_battery", True):
+        if adb_allowed and self.cfg.get("read_phone_battery", True) and self._hud_serial:
             phone = await self.telemetry.read_phone_battery(
-                float(self.cfg.get("phone_poll_interval_sec", 15.0))
+                float(self.cfg.get("phone_poll_interval_sec", 15.0)),
+                serial=self._hud_serial,
             )
+
+        monitor = await self.read_monitor_cached(force=False)
 
         snap = {
             "type": "telemetry",
@@ -587,7 +716,8 @@ class OrbisBridge:
                 "awake": awake,
                 "locked": locked,
                 "display_asleep": disp_asleep,
-                "camo_active": camo_active,
+                "webcam_active": webcam_active,
+                "camo_active": webcam_active,
                 "cpu_pct": cpu_pct,
                 "load_avg": list(load_avg),
                 "ram": ram,
@@ -596,6 +726,7 @@ class OrbisBridge:
             },
             "media": media,
             "phone": phone,
+            "monitor": monitor,
         }
         self.latest_payload = snap
         return snap
@@ -664,7 +795,63 @@ class OrbisBridge:
             rc, _, err = await run_cmd("pmset", "displaysleepnow", timeout=2.0)
             return rc == 0, err.strip() or "ok"
 
+        if action.startswith("monitor_"):
+            if self.ddc is None:
+                return False, "ddc_disabled"
+            async with self._ddc_lock:
+                ok, detail = await asyncio.to_thread(self._execute_ddc_sync, action)
+            if ok and self.latest_payload:
+                self.latest_payload["monitor"] = dict(self.ddc._state)
+                await self._broadcast_latest()
+            return ok, detail
+
         return False, "unhandled_action"
+
+    def _execute_ddc_sync(self, action: str) -> Tuple[bool, str]:
+        assert self.ddc is not None
+        if action == "monitor_input_usbc":
+            return self.ddc.set_input(INPUT_USBC)
+        if action == "monitor_input_hdmi1":
+            return self.ddc.set_input(INPUT_HDMI1)
+        if action == "monitor_input_hdmi2":
+            return self.ddc.set_input(INPUT_HDMI2)
+        if action == "monitor_input_dp":
+            return self.ddc.set_input(INPUT_DP)
+        if action == "monitor_input_toggle":
+            return self.ddc.toggle_input(INPUT_USBC, INPUT_HDMI1)
+        if action == "monitor_brightness_up":
+            return self.ddc.adjust_vcp(VCP_BRIGHTNESS, "brightness", 10)
+        if action == "monitor_brightness_down":
+            return self.ddc.adjust_vcp(VCP_BRIGHTNESS, "brightness", -10)
+        if action == "monitor_contrast_up":
+            return self.ddc.adjust_vcp(VCP_CONTRAST, "contrast", 5)
+        if action == "monitor_contrast_down":
+            return self.ddc.adjust_vcp(VCP_CONTRAST, "contrast", -5)
+        if action == "monitor_volume_up":
+            return self.ddc.adjust_vcp(VCP_AUDIO_VOLUME, "volume", 5)
+        if action == "monitor_volume_down":
+            return self.ddc.adjust_vcp(VCP_AUDIO_VOLUME, "volume", -5)
+        if action == "monitor_mute":
+            return self.ddc.toggle_mute()
+        if action == "monitor_preset_cycle":
+            return self.ddc.cycle_preset()
+        if action == "monitor_standby":
+            return self.ddc.standby()
+        return False, "unhandled_monitor_action"
+
+    async def _broadcast_latest(self) -> None:
+        if not self.clients or not self.latest_payload:
+            return
+        msg = json.dumps(self.latest_payload, separators=(",", ":"))
+        stale = []
+        for client in list(self.clients):
+            try:
+                await client.send_text(msg)
+            except Exception:
+                stale.append(client)
+        for client in stale:
+            self.clients.discard(client)
+            await client.close()
 
     async def broadcast_loop(self) -> None:
         interval = max(1.0, float(self.cfg.get("poll_interval_sec", 2.0)))
@@ -844,11 +1031,16 @@ class OrbisBridge:
                 self._shutdown_by_sigterm
                 and self.cfg.get("sleep_sync", True)
                 and self.cfg.get("sleep_phone_on_shutdown", True)
-                and self._last_adb_device_present
-                and not self._last_camo_active
+                and self._connected_serials
             ):
-                LOG.info("Bridge stopping via SIGTERM -> turning Android screen OFF")
-                await run_cmd(self.adb_bin, "shell", "input", "keyevent", "223", timeout=2.0)
+                LOG.info("Bridge stopping via SIGTERM -> turning Android screens OFF")
+                for ser in self._connected_serials:
+                    if self._last_webcam_active and ser == self._hud_serial:
+                        continue
+                    await run_cmd(*self._adb_cmd(ser, "shell", "input", "keyevent", "223"), timeout=2.0)
+
+            if self.ddc is not None:
+                self.ddc.close()
 
             for client in list(self.clients):
                 await client.close()

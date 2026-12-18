@@ -12,6 +12,7 @@
   let ws = null;
   let reconnectTimer = null;
   let offlineSleepTimer = null;
+  let isDeckMode = false;
 
   function pad2(n) {
     return String(n).padStart(2, "0");
@@ -126,11 +127,11 @@
     }
 
     const camoEl = document.getElementById("camo-status");
-    if (mac.camo_active) {
-      camoEl.textContent = "CAMO ACTIVE";
+    if (mac.webcam_active || mac.camo_active) {
+      camoEl.textContent = "CAM ACTIVE";
       camoEl.className = "text-ok";
     } else {
-      camoEl.textContent = "CAMO STANDBY";
+      camoEl.textContent = "CAM READY";
       camoEl.className = "";
     }
 
@@ -147,6 +148,56 @@
     } else {
       phoneEl.textContent = "BAT --%";
     }
+
+    if (isDeckMode) {
+      applyMonitorState(data.monitor);
+      updateDeckBatteryHint();
+    }
+  }
+
+  function applyMonitorState(mon) {
+    const readout = document.getElementById("mon-readout");
+    const deck = document.getElementById("deck-controls");
+    if (!readout || !deck) return;
+
+    if (!mon || !mon.available) {
+      readout.textContent = "NO DDC DISPLAY";
+      deck.querySelectorAll("[data-input]").forEach((b) => b.classList.remove("active"));
+      return;
+    }
+    const parts = [];
+    if (mon.input) parts.push(mon.input);
+    if (mon.brightness != null) parts.push(`BRT ${mon.brightness}%`);
+    if (mon.volume != null) parts.push(mon.muted ? "MUTED" : `VOL ${mon.volume}`);
+    readout.textContent = parts.join(" · ") || "ONLINE";
+
+    deck.querySelectorAll("[data-input]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.input === mon.input);
+    });
+  }
+
+  function updateDeckBatteryHint() {
+    const hint = document.getElementById("deck-bat-hint");
+    if (!hint || !navigator.getBattery) return;
+    navigator.getBattery().then((bat) => {
+      const pct = Math.round(bat.level * 100);
+      if (bat.charging && pct >= 70) {
+        hint.textContent = `DECK BATTERY ${pct}% — UNPLUG TO PROTECT CELL`;
+        hint.classList.remove("hidden");
+      } else if (!bat.charging && pct <= 35) {
+        hint.textContent = `DECK BATTERY ${pct}% — PLUG IN TO CHARGE`;
+        hint.classList.remove("hidden");
+      } else {
+        hint.classList.add("hidden");
+      }
+    }).catch(() => {});
+  }
+
+  function handleActionAck(ack) {
+    const el = document.getElementById("deck-ack");
+    if (!el || !ack) return;
+    const label = String(ack.action || "").replace(/^monitor_/, "").toUpperCase();
+    el.textContent = ack.ok ? `OK · ${ack.detail || label}` : `ERR · ${ack.detail || label}`;
   }
 
   function setWsStatus(text, ok) {
@@ -196,6 +247,7 @@
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type === "telemetry") applyTelemetry(msg);
+        else if (msg.type === "ack") handleActionAck(msg);
       } catch (_) {}
     };
     ws.onclose = () => {
@@ -216,7 +268,10 @@
   function initOptionalDeckMode() {
     const params = new URLSearchParams(location.search);
     if (params.get("mode") !== "deck") return;
+    isDeckMode = true;
+    const cal = document.getElementById("hud-calendar");
     const deck = document.getElementById("deck-controls");
+    if (cal) cal.classList.add("hidden");
     if (!deck) return;
     deck.classList.remove("hidden");
     deck.querySelectorAll(".ctrl-btn[data-action]").forEach((btn) => {
@@ -228,6 +283,7 @@
         }
       });
     });
+    updateDeckBatteryHint();
   }
 
   document.addEventListener("DOMContentLoaded", () => {

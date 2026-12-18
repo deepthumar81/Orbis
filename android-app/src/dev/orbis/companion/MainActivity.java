@@ -3,6 +3,7 @@ package dev.orbis.companion;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Color;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -37,7 +38,7 @@ import android.webkit.WebViewClient;
  */
 public class MainActivity extends Activity implements SensorEventListener {
 
-    private static final String ORBIS_URL = "http://127.0.0.1:8765/";
+    private static final String ORBIS_BASE_URL = "http://127.0.0.1:8765/";
     private static final float FALLBACK_BRIGHTNESS = 0.20f;
     private static final long RETRY_DELAY_MS = 3000L;
     private static final long WAITING_SLEEP_TIMEOUT_MS = 20000L;
@@ -47,6 +48,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     private Sensor lightSensor;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
+    private String targetUrl = ORBIS_BASE_URL;
     private boolean autoBrightnessEnabled = true;
     private float minBrightnessCap = 0.08f;  // ~35 nits dark room floor
     private float maxBrightnessCap = 0.42f;  // ~180 nits hard OLED safety cap
@@ -59,7 +61,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         @Override
         public void run() {
             if (webView != null && waitingForBridge) {
-                webView.loadUrl(ORBIS_URL);
+                webView.loadUrl(targetUrl);
             }
         }
     };
@@ -114,7 +116,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (url != null && url.startsWith(ORBIS_URL)) {
+                if (url != null && url.startsWith(ORBIS_BASE_URL)) {
                     waitingForBridge = false;
                     handler.removeCallbacks(retryLoad);
                     handler.removeCallbacks(releaseWakeOnOffline);
@@ -136,7 +138,31 @@ public class MainActivity extends Activity implements SensorEventListener {
 
         setContentView(webView);
         applyImmersiveMode();
-        webView.loadUrl(ORBIS_URL);
+        targetUrl = resolveUrlFromIntent(getIntent());
+        webView.loadUrl(targetUrl);
+    }
+
+    private String resolveUrlFromIntent(Intent intent) {
+        if (intent != null) {
+            String mode = intent.getStringExtra("mode");
+            if ("deck".equalsIgnoreCase(mode)) {
+                return ORBIS_BASE_URL + "?mode=deck";
+            }
+        }
+        return ORBIS_BASE_URL;
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String nextUrl = resolveUrlFromIntent(intent);
+        if (!nextUrl.equals(targetUrl)) {
+            targetUrl = nextUrl;
+            if (webView != null) {
+                webView.loadUrl(targetUrl);
+            }
+        }
     }
 
     private void showWaitingScreen() {
@@ -257,7 +283,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             sensorManager.registerListener(this, lightSensor, SensorManager.SENSOR_DELAY_NORMAL);
         }
         if (waitingForBridge && webView != null) {
-            webView.loadUrl(ORBIS_URL);
+            webView.loadUrl(targetUrl);
         }
     }
 

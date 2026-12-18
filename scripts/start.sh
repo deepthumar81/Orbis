@@ -26,10 +26,23 @@ if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
   exit 0
 fi
 
-if command -v adb >/dev/null 2>&1; then
-  if adb devices | grep -q $'\tdevice$'; then
-    adb reverse "tcp:${PORT}" "tcp:${PORT}" >/dev/null 2>&1 && \
-      echo "USB adb reverse enabled: phone 127.0.0.1:${PORT} -> Mac 127.0.0.1:${PORT}" || true
+ADB_BIN="adb"
+if [[ -x "/Applications/IriunWebcam.app/Contents/MacOS/adb" ]]; then
+  ADB_BIN="/Applications/IriunWebcam.app/Contents/MacOS/adb"
+fi
+
+list_adb_serials() {
+  "$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}'
+}
+
+if command -v "$ADB_BIN" >/dev/null 2>&1 || [[ -x "$ADB_BIN" ]]; then
+  SERIALS="$(list_adb_serials)"
+  if [[ -n "$SERIALS" ]]; then
+    while IFS= read -r SER; do
+      [[ -n "$SER" ]] || continue
+      "$ADB_BIN" -s "$SER" reverse "tcp:${PORT}" "tcp:${PORT}" >/dev/null 2>&1 && \
+        echo "USB adb reverse enabled [$SER]: phone 127.0.0.1:${PORT} -> Mac 127.0.0.1:${PORT}" || true
+    done <<< "$SERIALS"
   else
     echo "Note: No authorized Android device detected yet; Orbis will auto-enable adb reverse once plugged in."
   fi
@@ -38,14 +51,25 @@ else
 fi
 
 open_phone_ui() {
-  if command -v adb >/dev/null 2>&1 && adb devices | grep -q $'\tdevice$'; then
-    if adb shell pm path dev.orbis.companion >/dev/null 2>&1; then
-      adb shell am start -n dev.orbis.companion/.MainActivity >/dev/null 2>&1 || true
-      echo "Launched native Orbis app (dev.orbis.companion) on connected Android device."
-    else
-      adb shell am start -a android.intent.action.VIEW -d "http://127.0.0.1:${PORT}" >/dev/null 2>&1 || true
-      echo "Opened http://127.0.0.1:${PORT} in Android browser (install android-app/dist/Orbis.apk for native fullscreen)."
-    fi
+  if command -v "$ADB_BIN" >/dev/null 2>&1 || [[ -x "$ADB_BIN" ]]; then
+    local idx=0
+    while IFS= read -r SER; do
+      [[ -n "$SER" ]] || continue
+      local mode="hud"
+      if [[ $idx -ge 1 ]]; then
+        mode="deck"
+      fi
+      if "$ADB_BIN" -s "$SER" shell pm path dev.orbis.companion >/dev/null 2>&1; then
+        "$ADB_BIN" -s "$SER" shell am start -n dev.orbis.companion/.MainActivity --es mode "$mode" >/dev/null 2>&1 || true
+        echo "Launched native Orbis app ($mode) on $SER."
+      else
+        local url="http://127.0.0.1:${PORT}"
+        [[ "$mode" == "deck" ]] && url="${url}/?mode=deck"
+        "$ADB_BIN" -s "$SER" shell am start -a android.intent.action.VIEW -d "$url" >/dev/null 2>&1 || true
+        echo "Opened $url on $SER."
+      fi
+      idx=$((idx + 1))
+    done <<< "$(list_adb_serials)"
   fi
 }
 

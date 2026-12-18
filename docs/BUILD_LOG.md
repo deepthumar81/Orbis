@@ -141,3 +141,20 @@ Running `acc -t` hung indefinitely inside `release-lock.sh` at `flock 0`.
    - Removed tiny touch buttons from default monitor mode (preserved under `?mode=deck` for close-up secondary touch-deck devices).
    - Enforced symmetric `54px` horizontal safe margins (`max(54px, env(safe-area-inset-left/right))`) to clear the `100 px` (`38 CSS px`) center punch-hole in both landscape rotations and after 30-minute layout mirroring.
    - Visually verified via lossless `2400×1080` device screenshot (`assets/orbis-studio-telemetry-live.png`), confirming `BAT 77% BYPASS · 0 mA · 28.2°C`, `LUX 8 · BRT 15%`, crisp circular today highlight, and full cutout clearance.
+
+---
+
+## Phase 4 — Direct USB-C Webcam Stability, DDC/CI Monitor Control & Multi-Device Deck (v0.2.1 / v0.3)
+
+### 1. Eliminating Webcam USB Drops (Camo AOA vs. Iriun ADB + Direct Port)
+- **Camo Studio forensic finding:** Camo Studio on macOS only supports Android via AOA (`AndroidAOAUSBDeviceConnection`) and logs `ADB device (...), refusing to put into AOA mode` whenever USB Debugging is ON, while dropping packets through USB hubs (`WARNING: USB hub detected`).
+- **Iriun Webcam (`2.9.1`) over shared ADB:** Switched webcam stack to Iriun Webcam (`com.jacksoftw.webcam` + macOS Camera Extension + `Iriun Mic #0`), sharing its bundled `adb 34.0.5` binary on port `5037` so both `adb forward` (Iriun `4600→4697`, `4699→4699`) and `adb reverse` (Orbis `8765→8765`) run over one USB cable without Wi-Fi.
+- **Monitor hub bottleneck resolved:** Even Iriun stalled after ~10s through the monitor's built-in `05e3:0610` hub; moving the Moto G31 directly to a Mac mini USB-C port resolved drops completely (15s continuous live stream, `adb forward` stable, ACC bypass holding **`-2.2 mA` at `28.6°C`**).
+
+### 2. Zero-Dependency DDC/CI Monitor Controller (`mac-agent/ddc_controller.py`)
+- Built pure-Python `ctypes` wrapper around macOS `IOKit.framework` (`DCPAVServiceProxy` → `IOAVServiceCreateWithService` / `IOAVServiceWriteI2C` / `IOAVServiceReadI2C`) with `threading.Lock` + 30s state cache (`asyncio.Lock` + `asyncio.to_thread` in `orbis_bridge.py`) to avoid I2C contention with `MonitorControl.app`.
+- Verified live against Acer Nitro XV275K P5 (`VCP 0x60=0x10 USB-C`, `0x10 Brightness=26`, `0x12 Contrast=60`, `0x62 Volume=17`, `0x14 Preset=6500K`), plus safe 5-second `test-input-revert` (`USB-C → HDMI 1 → USB-C` auto-recovery confirmed).
+
+### 3. Multi-Device USB ADB & Honor 7X Touch Deck (`?mode=deck`)
+- Upgraded `orbis_bridge.py`, `scripts/start.sh`, and `scripts/stop.sh` to enumerate all authorized `adb devices` serials and maintain `adb -s <serial> reverse tcp:8765` per device (`hud_serial` for Moto G31 HUD + Iriun auto-switch; `deck_serial` for Honor 7X `?mode=deck` launch).
+- Upgraded `Orbis.apk` to `v0.2.1` (`versionCode="3"`) with `--es mode deck` intent routing (`onCreate` + `onNewIntent`), and expanded `ui/` `?mode=deck` with large-tile Monitor DDC/CI controls (`USB-C`, `HDMI 1`, `HDMI 2`, `DP`, `BRT −/+`, `MON MUTE`, `STANDBY`, `PRESET`) and an unrooted battery plug/unplug reminder. Verified both HUD (`assets/orbis-studio-telemetry-live.png`) and Deck (`assets/orbis-deck-live.png`) via live device screenshots.
