@@ -13,6 +13,8 @@
   let reconnectTimer = null;
   let offlineSleepTimer = null;
   let isDeckMode = false;
+  let clientTier = "wired";
+  let canControlMonitor = true;
 
   function pad2(n) {
     return String(n).padStart(2, "0");
@@ -149,8 +151,14 @@
       phoneEl.textContent = "BAT --%";
     }
 
+    if (clientTier === "lan" && typeof mac.awake === "boolean") {
+      window.OrbisNative?.setKeepScreenOn?.(mac.awake);
+    }
+
     if (isDeckMode) {
-      applyMonitorState(data.monitor);
+      if (canControlMonitor) {
+        applyMonitorState(data.monitor);
+      }
       updateDeckBatteryHint();
     }
   }
@@ -207,13 +215,32 @@
     el.className = ok ? "text-ok" : "";
   }
 
+  function applyCapabilities(msg) {
+    clientTier = msg.tier || "wired";
+    canControlMonitor = Boolean(msg.capabilities?.monitor_ddc);
+    setWsStatus(clientTier === "lan" ? "WIFI LIVE" : "USB LIVE", true);
+
+    const deck = document.getElementById("deck-controls");
+    if (!deck) return;
+    if (!canControlMonitor) {
+      deck.querySelectorAll(".deck-section").forEach((sec) => {
+        if (sec.querySelector('[data-action^="monitor_"]') && !sec.querySelector('[data-action^="media_"]')) {
+          sec.classList.add("hidden");
+        }
+      });
+      deck.querySelectorAll('[data-action^="monitor_"], [data-action="sleep_display"]').forEach((btn) => {
+        btn.classList.add("hidden");
+      });
+    }
+  }
+
   function onConnected() {
     if (offlineSleepTimer) {
       clearTimeout(offlineSleepTimer);
       offlineSleepTimer = null;
     }
     window.OrbisNative?.setKeepScreenOn?.(true);
-    setWsStatus("USB LIVE", true);
+    setWsStatus(clientTier === "lan" ? "WIFI LIVE" : "USB LIVE", true);
   }
 
   function onDisconnected() {
@@ -232,8 +259,10 @@
       reconnectTimer = null;
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${proto}//${location.host}/ws`;
-    setWsStatus("USB SYNC...", false);
+    const token = new URLSearchParams(location.search).get("token");
+    const wsQuery = token ? `?token=${encodeURIComponent(token)}` : "";
+    const url = `${proto}//${location.host}/ws${wsQuery}`;
+    setWsStatus(token || clientTier === "lan" ? "WIFI SYNC..." : "USB SYNC...", false);
 
     try {
       ws = new WebSocket(url);
@@ -247,7 +276,8 @@
     ws.onmessage = (evt) => {
       try {
         const msg = JSON.parse(evt.data);
-        if (msg.type === "telemetry") applyTelemetry(msg);
+        if (msg.type === "hello") applyCapabilities(msg);
+        else if (msg.type === "telemetry") applyTelemetry(msg);
         else if (msg.type === "ack") handleActionAck(msg);
       } catch (_) {}
     };

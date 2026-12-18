@@ -1,6 +1,19 @@
 {
   "host": "127.0.0.1",
   "port": 8765,
+  "lan_enabled": false,
+  "lan_host": "0.0.0.0",
+  "lan_port": 8766,
+  "lan_token": "",
+  "lan_private_only": true,
+  "lan_allowed_actions": [
+    "media_play_pause",
+    "media_next",
+    "media_prev",
+    "volume_up",
+    "volume_down",
+    "volume_mute"
+  ],
   "poll_interval_sec": 2.0,
   "phone_poll_interval_sec": 15.0,
   "ddc_enabled": true,

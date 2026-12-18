@@ -20,19 +20,25 @@ import asyncio
 import base64
 import ctypes
 import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import plistlib
 import re
+import secrets
 import shutil
 import signal
+import socket
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qs
 
 from ddc_controller import (
     DDCController,
@@ -71,7 +77,78 @@ LOCAL_CONFIG_PATH = Path(__file__).resolve().parent / "config.local.json"
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+LAN_HARD_BLOCKED_PREFIXES = ("monitor_",)
+LAN_HARD_BLOCKED_ACTIONS = frozenset(
+    {"sleep_display", "monitor_standby", "shutdown", "reboot"}
+)
+LAN_AUTH_MAX_FAILURES = 10
+LAN_AUTH_WINDOW_SEC = 60.0
+
 LOG = logging.getLogger("orbis")
+
+
+def _ensure_lan_token(cfg: Dict[str, Any], local_cfg_path: Path) -> str:
+    """Return existing LAN pairing token or generate and persist a 192-bit token."""
+    existing = str(cfg.get("lan_token", "")).strip()
+    if existing:
+        return existing
+
+    token = secrets.token_urlsafe(24)
+    local_data: Dict[str, Any] = {}
+    if local_cfg_path.exists():
+        try:
+            with local_cfg_path.open("r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                local_data = parsed
+        except Exception:
+            local_data = {}
+
+    local_data["lan_token"] = token
+    with local_cfg_path.open("w", encoding="utf-8") as fh:
+        json.dump(local_data, fh, indent=2)
+        fh.write("\n")
+    try:
+        os.chmod(local_cfg_path, 0o600)
+    except OSError:
+        pass
+    cfg["lan_token"] = token
+    return token
+
+
+def _detect_lan_ips() -> List[str]:
+    """Detect local private IPv4 addresses without transmitting network packets."""
+    ips: List[str] = []
+    for iface in ("en1", "en0"):
+        try:
+            res = subprocess.run(
+                ["ipconfig", "getifaddr", iface],
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+            )
+            cand = res.stdout.strip()
+            if cand:
+                ip_obj = ipaddress.ip_address(cand)
+                if ip_obj.version == 4 and ip_obj.is_private and not ip_obj.is_loopback and not ip_obj.is_link_local:
+                    if cand not in ips:
+                        ips.append(cand)
+        except Exception:
+            pass
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("192.0.2.1", 80))
+            cand = sock.getsockname()[0]
+            ip_obj = ipaddress.ip_address(cand)
+            if ip_obj.version == 4 and ip_obj.is_private and not ip_obj.is_loopback and not ip_obj.is_link_local:
+                if cand not in ips:
+                    ips.append(cand)
+        finally:
+            sock.close()
+    except Exception:
+        pass
+    return ips
 
 
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
@@ -401,9 +478,15 @@ class MacTelemetry:
 
 
 class WSClient:
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        tier: str = "wired",
+    ) -> None:
         self.reader = reader
         self.writer = writer
+        self.tier = tier
         self.closed = False
 
     async def send_text(self, text: str) -> None:
@@ -498,8 +581,11 @@ def resolve_adb_bin(configured: str, prefer_iriun_adb: bool = False) -> str:
 
 
 class OrbisBridge:
-    def __init__(self, cfg: Dict[str, Any]) -> None:
+    def __init__(
+        self, cfg: Dict[str, Any], local_config_path: Path = LOCAL_CONFIG_PATH
+    ) -> None:
         self.cfg = cfg
+        self.local_config_path = local_config_path
         webcam_uses_adb = bool(cfg.get("webcam_uses_adb", True))
         webcam_proc = str(
             cfg.get("webcam_process_name", cfg.get("camo_process_name", "IriunWebcam"))
@@ -509,6 +595,16 @@ class OrbisBridge:
             str(cfg.get("adb_path", "auto")), prefer_iriun_adb=self._prefer_iriun_adb
         )
         self.allowed_actions: Set[str] = set(cfg.get("allowed_actions", []))
+        self.lan_enabled = bool(cfg.get("lan_enabled", False))
+        self.lan_token = (
+            _ensure_lan_token(cfg, self.local_config_path) if self.lan_enabled else ""
+        )
+        self.lan_allowed_actions: Set[str] = {
+            str(a)
+            for a in cfg.get("lan_allowed_actions", [])
+            if not self._is_hard_blocked_on_lan(str(a))
+        }
+        self._lan_auth_failures: Dict[str, List[float]] = {}
         self.telemetry = MacTelemetry(self.adb_bin, adb_env=self._adb_env())
         self.ddc_enabled = bool(cfg.get("ddc_enabled", True))
         self.ddc: Optional[DDCController] = (
@@ -1070,8 +1166,81 @@ exit 0
         self.latest_payload = snap
         return snap
 
-    async def execute_action(self, action: str) -> Tuple[bool, str]:
-        if action not in self.allowed_actions:
+    @staticmethod
+    def _is_hard_blocked_on_lan(action: str) -> bool:
+        if action in LAN_HARD_BLOCKED_ACTIONS:
+            return True
+        return any(action.startswith(prefix) for prefix in LAN_HARD_BLOCKED_PREFIXES)
+
+    @staticmethod
+    def _is_private_peer(peer_ip: str) -> bool:
+        if not peer_ip:
+            return False
+        try:
+            addr = ipaddress.ip_address(peer_ip)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+                addr = addr.ipv4_mapped
+            return addr.is_private or addr.is_loopback or addr.is_link_local
+        except ValueError:
+            return False
+
+    def _is_rate_limited_ip(self, peer_ip: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - LAN_AUTH_WINDOW_SEC
+        recent = [ts for ts in self._lan_auth_failures.get(peer_ip, []) if ts >= cutoff]
+        if recent:
+            self._lan_auth_failures[peer_ip] = recent
+        else:
+            self._lan_auth_failures.pop(peer_ip, None)
+        return len(recent) >= LAN_AUTH_MAX_FAILURES
+
+    def _record_auth_failure(self, peer_ip: str) -> None:
+        now = time.monotonic()
+        cutoff = now - LAN_AUTH_WINDOW_SEC
+        recent = [ts for ts in self._lan_auth_failures.get(peer_ip, []) if ts >= cutoff]
+        recent.append(now)
+        self._lan_auth_failures[peer_ip] = recent
+
+    @staticmethod
+    def _extract_request_token(query_str: str, headers: Dict[str, str]) -> Tuple[str, bool]:
+        if query_str:
+            qs = parse_qs(query_str, keep_blank_values=False)
+            tok = (qs.get("token") or [""])[0].strip()
+            if tok:
+                return tok, True
+
+        auth_hdr = headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            tok = auth_hdr[7:].strip()
+            if tok:
+                return tok, False
+
+        cookie_hdr = headers.get("cookie", "")
+        for part in cookie_hdr.split(";"):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            if k.strip() == "orbis_token":
+                tok = v.strip().strip('"')
+                if tok:
+                    return tok, False
+        return "", False
+
+    def _verify_lan_token(self, token: str) -> bool:
+        return bool(
+            self.lan_token and token and hmac.compare_digest(token, self.lan_token)
+        )
+
+    async def execute_action(
+        self, action: str, tier: str = "wired"
+    ) -> Tuple[bool, str]:
+        if tier == "lan":
+            if self._is_hard_blocked_on_lan(action):
+                LOG.warning("Blocked restricted action '%s' from LAN client", action)
+                return False, "blocked_on_lan"
+            if action not in self.lan_allowed_actions:
+                return False, "action_not_allowed_on_lan"
+        elif action not in self.allowed_actions:
             return False, "action_not_allowed"
 
         if action in ("media_play_pause", "media_next", "media_prev"):
@@ -1216,7 +1385,10 @@ exit 0
                 pass
 
     async def handle_client(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        tier: str = "wired",
     ) -> None:
         try:
             raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
@@ -1230,37 +1402,91 @@ exit 0
             return
 
         method, target = lines[0].split(" ")[:2]
-        path = target.split("?", 1)[0]
+        if "?" in target:
+            path, query_str = target.split("?", 1)
+        else:
+            path, query_str = target, ""
         headers: Dict[str, str] = {}
         for ln in lines[1:]:
             if ":" in ln:
                 k, v = ln.split(":", 1)
                 headers[k.strip().lower()] = v.strip()
 
+        extra_headers: Optional[List[str]] = None
+        if tier == "lan":
+            peer = writer.get_extra_info("peername")
+            peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+            if self.cfg.get("lan_private_only", True) and not self._is_private_peer(peer_ip):
+                await self._send_http(writer, 403, "text/plain", b"Forbidden")
+                return
+            if self._is_rate_limited_ip(peer_ip):
+                await self._send_http(writer, 429, "text/plain", b"Too Many Requests")
+                return
+            token, from_query = self._extract_request_token(query_str, headers)
+            if not self._verify_lan_token(token):
+                self._record_auth_failure(peer_ip)
+                await self._send_http(writer, 401, "text/plain", b"Unauthorized")
+                return
+            if from_query:
+                extra_headers = [
+                    f"Set-Cookie: orbis_token={self.lan_token}; HttpOnly; SameSite=Strict; Path=/"
+                ]
+
         if (
             path == "/ws"
             and headers.get("upgrade", "").lower() == "websocket"
             and "sec-websocket-key" in headers
         ):
-            await self._handle_websocket(headers["sec-websocket-key"], reader, writer)
+            await self._handle_websocket(
+                headers["sec-websocket-key"], reader, writer, tier=tier
+            )
             return
 
         if method != "GET":
             await self._send_http(writer, 405, "text/plain", b"Method Not Allowed")
             return
 
-        if path == "/api/status":
-            body = json.dumps(self.latest_payload or {"status": "starting"}).encode("utf-8")
+        if path == "/api/pair-info":
+            if tier != "wired":
+                await self._send_http(writer, 403, "text/plain", b"Forbidden")
+                return
+            lan_port = int(self.cfg.get("lan_port", 8766))
+            lan_ips = await asyncio.to_thread(_detect_lan_ips)
+            pair_urls = (
+                [
+                    f"http://{ip}:{lan_port}/?mode=deck&token={self.lan_token}"
+                    for ip in lan_ips
+                ]
+                if self.lan_enabled and self.lan_token
+                else []
+            )
+            body = json.dumps(
+                {
+                    "lan_enabled": self.lan_enabled,
+                    "lan_port": lan_port,
+                    "lan_ips": lan_ips,
+                    "pair_urls": pair_urls,
+                    "lan_allowed_actions": sorted(self.lan_allowed_actions),
+                }
+            ).encode("utf-8")
             await self._send_http(writer, 200, "application/json", body)
             return
 
-        await self._serve_static(writer, path)
+        if path == "/api/status":
+            body = json.dumps(self.latest_payload or {"status": "starting"}).encode("utf-8")
+            await self._send_http(
+                writer, 200, "application/json", body, extra_headers=extra_headers
+            )
+            return
+
+        await self._serve_static(writer, path, extra_headers=extra_headers)
 
     async def _handle_websocket(
         self,
         ws_key: str,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        tier: str = "wired",
     ) -> None:
         accept = base64.b64encode(
             hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
@@ -1274,11 +1500,20 @@ exit 0
         writer.write(resp.encode("ascii"))
         await writer.drain()
 
-        client = WSClient(reader, writer)
+        client = WSClient(reader, writer, tier=tier)
         self.clients.add(client)
-        LOG.info("WebSocket client connected (total=%d)", len(self.clients))
+        LOG.info("WebSocket client connected [%s] (total=%d)", tier, len(self.clients))
 
         try:
+            hello = {
+                "type": "hello",
+                "tier": tier,
+                "capabilities": {
+                    "monitor_ddc": tier == "wired",
+                    "deck_actions": True,
+                },
+            }
+            await client.send_text(json.dumps(hello, separators=(",", ":")))
             if self.latest_payload:
                 await client.send_text(
                     json.dumps(self.latest_payload, separators=(",", ":"))
@@ -1293,7 +1528,7 @@ exit 0
                     continue
                 if isinstance(req, dict) and req.get("type") == "action":
                     action = str(req.get("action", ""))
-                    ok, detail = await self.execute_action(action)
+                    ok, detail = await self.execute_action(action, tier=client.tier)
                     ack = {
                         "type": "ack",
                         "action": action,
@@ -1306,30 +1541,57 @@ exit 0
         finally:
             self.clients.discard(client)
             await client.close()
-            LOG.info("WebSocket client disconnected (total=%d)", len(self.clients))
+            LOG.info("WebSocket client disconnected [%s] (total=%d)", tier, len(self.clients))
 
-    async def _serve_static(self, writer: asyncio.StreamWriter, req_path: str) -> None:
+    async def _serve_static(
+        self,
+        writer: asyncio.StreamWriter,
+        req_path: str,
+        extra_headers: Optional[List[str]] = None,
+    ) -> None:
         rel = "index.html" if req_path in ("/", "") else req_path.lstrip("/")
         target = (UI_DIR / rel).resolve()
         if not str(target).startswith(str(UI_DIR)) or not target.is_file():
-            await self._send_http(writer, 404, "text/plain", b"Not Found")
+            await self._send_http(
+                writer, 404, "text/plain", b"Not Found", extra_headers=extra_headers
+            )
             return
         ctype, _ = mimetypes.guess_type(str(target))
         content = target.read_bytes()
-        await self._send_http(writer, 200, ctype or "application/octet-stream", content)
+        await self._send_http(
+            writer,
+            200,
+            ctype or "application/octet-stream",
+            content,
+            extra_headers=extra_headers,
+        )
 
     @staticmethod
     async def _send_http(
-        writer: asyncio.StreamWriter, status: int, content_type: str, body: bytes
+        writer: asyncio.StreamWriter,
+        status: int,
+        content_type: str,
+        body: bytes,
+        extra_headers: Optional[List[str]] = None,
     ) -> None:
-        reasons = {200: "OK", 404: "Not Found", 405: "Method Not Allowed"}
-        hdr = (
-            f"HTTP/1.1 {status} {reasons.get(status, 'OK')}\r\n"
-            f"Content-Type: {content_type}; charset=utf-8\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            "Cache-Control: no-store\r\n"
-            "Connection: close\r\n\r\n"
-        )
+        reasons = {
+            200: "OK",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            405: "Method Not Allowed",
+            429: "Too Many Requests",
+        }
+        header_lines = [
+            f"HTTP/1.1 {status} {reasons.get(status, 'OK')}",
+            f"Content-Type: {content_type}; charset=utf-8",
+            f"Content-Length: {len(body)}",
+            "Cache-Control: no-store",
+            "Connection: close",
+        ]
+        if extra_headers:
+            header_lines.extend(extra_headers)
+        hdr = "\r\n".join(header_lines) + "\r\n\r\n"
         writer.write(hdr.encode("ascii") + body)
         await writer.drain()
         writer.close()
@@ -1350,8 +1612,23 @@ exit 0
 
         await self.collect_snapshot()
 
-        server = await asyncio.start_server(self.handle_client, host, port)
+        server = await asyncio.start_server(
+            lambda r, w: self.handle_client(r, w, tier="wired"), host, port
+        )
         LOG.info("Orbis bridge listening on http://%s:%d (ws://%s:%d/ws)", host, port, host, port)
+
+        lan_server: Optional[asyncio.AbstractServer] = None
+        if self.lan_enabled:
+            lan_host = str(self.cfg.get("lan_host", "0.0.0.0"))
+            lan_port = int(self.cfg.get("lan_port", 8766))
+            lan_server = await asyncio.start_server(
+                lambda r, w: self.handle_client(r, w, tier="lan"), lan_host, lan_port
+            )
+            LOG.info(
+                "Orbis Tier-2 LAN deck listening on http://%s:%d (token auth active, monitor DDC blocked)",
+                lan_host,
+                lan_port,
+            )
 
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1385,6 +1662,9 @@ exit 0
                 await client.close()
             server.close()
             await server.wait_closed()
+            if lan_server is not None:
+                lan_server.close()
+                await lan_server.wait_closed()
             LOG.info("Orbis bridge stopped cleanly.")
 
 
@@ -1393,6 +1673,7 @@ def main() -> int:
     parser.add_argument("--config", help="Optional path to override config JSON")
     parser.add_argument("--host", help="Bind host (default 127.0.0.1)")
     parser.add_argument("--port", type=int, help="Bind port (default 8765)")
+    parser.add_argument("--lan", action="store_true", help="Enable Tier-2 authenticated LAN listener")
     parser.add_argument("--no-sleep-sync", action="store_true", help="Disable Mac lock/sleep screen sync")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
@@ -1408,6 +1689,8 @@ def main() -> int:
         cfg["host"] = args.host
     if args.port:
         cfg["port"] = args.port
+    if args.lan:
+        cfg["lan_enabled"] = True
     if args.no_sleep_sync:
         cfg["sleep_sync"] = False
 
