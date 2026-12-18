@@ -371,6 +371,12 @@ html, body {
   color: var(--warn);
 }
 
+.ctrl-btn.armed {
+  background: #2b110f;
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
 .deck-hint {
   font-family: var(--mono);
   font-size: 0.74rem;

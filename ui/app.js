@@ -197,7 +197,8 @@
     const el = document.getElementById("deck-ack");
     if (!el || !ack) return;
     const label = String(ack.action || "").replace(/^monitor_/, "").toUpperCase();
-    el.textContent = ack.ok ? `OK · ${ack.detail || label}` : `ERR · ${ack.detail || label}`;
+    const detail = ack.detail === "rate_limited" ? "RATE LIMITED" : (ack.detail || label);
+    el.textContent = ack.ok ? `OK · ${detail}` : `ERR · ${detail}`;
   }
 
   function setWsStatus(text, ok) {
@@ -275,7 +276,36 @@
     if (!deck) return;
     deck.classList.remove("hidden");
     deck.querySelectorAll(".ctrl-btn[data-action]").forEach((btn) => {
+      const confirmLabel = btn.dataset.confirm;
+      const baseLabel = btn.textContent.trim();
+      let confirmTimer = null;
+
       btn.addEventListener("click", () => {
+        if (confirmLabel && !btn.classList.contains("armed")) {
+          btn.classList.add("armed");
+          btn.textContent = confirmLabel;
+          const ackEl = document.getElementById("deck-ack");
+          if (ackEl) ackEl.textContent = "TAP AGAIN TO CONFIRM (3S)";
+          if (confirmTimer) clearTimeout(confirmTimer);
+          confirmTimer = setTimeout(() => {
+            btn.classList.remove("armed");
+            btn.textContent = baseLabel;
+            if (ackEl && ackEl.textContent === "TAP AGAIN TO CONFIRM (3S)") {
+              ackEl.textContent = "READY";
+            }
+            confirmTimer = null;
+          }, 3500);
+          return;
+        }
+
+        if (confirmTimer) {
+          clearTimeout(confirmTimer);
+          confirmTimer = null;
+        }
+        if (confirmLabel) {
+          btn.classList.remove("armed");
+          btn.textContent = baseLabel;
+        }
         btn.classList.add("flash");
         setTimeout(() => btn.classList.remove("flash"), 180);
         if (ws && ws.readyState === WebSocket.OPEN) {

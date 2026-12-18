@@ -36,6 +36,25 @@ VCP_AUDIO_VOLUME = 0x62
 VCP_AUDIO_MUTE = 0x8D
 VCP_POWER_MODE = 0xD6
 
+POWER_ON = 0x01
+POWER_STANDBY = 0x04
+
+ALLOWED_VCP_CODES = frozenset({
+    VCP_BRIGHTNESS,
+    VCP_CONTRAST,
+    VCP_COLOR_PRESET,
+    VCP_INPUT_SOURCE,
+    VCP_AUDIO_VOLUME,
+    VCP_AUDIO_MUTE,
+    VCP_POWER_MODE,
+})
+
+DEFAULT_MIN_WRITE_INTERVAL_SEC = 0.5
+VCP_COOLDOWN_SEC = {
+    VCP_INPUT_SOURCE: 2.0,
+    VCP_POWER_MODE: 3.0,
+}
+
 INPUT_USBC = 0x10
 INPUT_HDMI1 = 0x11
 INPUT_HDMI2 = 0x12
@@ -50,6 +69,28 @@ INPUT_CODE_TO_NAME = {
 
 PRESET_CYCLE = [0x05, 0x06, 0x08, 0x0B]
 PRESET_NAMES = {0x05: "6500K", 0x06: "7500K", 0x08: "9300K", 0x0B: "User"}
+
+_VCP_ALLOWED_SETS = {
+    VCP_INPUT_SOURCE: frozenset(INPUT_CODE_TO_NAME.keys()),
+    VCP_COLOR_PRESET: frozenset(PRESET_CYCLE),
+    VCP_AUDIO_MUTE: frozenset({1, 2}),
+    VCP_POWER_MODE: frozenset({POWER_ON, POWER_STANDBY}),
+}
+_VCP_PERCENT_CODES = frozenset({VCP_BRIGHTNESS, VCP_CONTRAST, VCP_AUDIO_VOLUME})
+
+
+def validate_vcp_write(code: int, value: int) -> Tuple[bool, str]:
+    """Validate VCP code against the safe allowlist and hardware bounds."""
+    if isinstance(code, bool) or not isinstance(code, int) or code not in ALLOWED_VCP_CODES:
+        return False, "vcp_not_allowed"
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False, "value_out_of_range"
+    if code in _VCP_PERCENT_CODES:
+        return (True, "ok") if 0 <= value <= 100 else (False, "value_out_of_range")
+    allowed = _VCP_ALLOWED_SETS.get(code)
+    if allowed is not None:
+        return (True, "ok") if value in allowed else (False, "value_out_of_range")
+    return False, "vcp_not_allowed"
 
 DDC_CHIP_ADDR = 0x37
 DDC_DATA_ADDR = 0x51
@@ -172,12 +213,20 @@ class _IOKitDDC:
 
 
 class DDCController:
-    """Thread-safe DDC/CI monitor controller with slow caching to avoid I2C contention."""
+    """Thread-safe DDC/CI monitor controller with caching and EEPROM write protection."""
 
-    def __init__(self, cache_ttl_sec: float = 30.0) -> None:
+    def __init__(
+        self,
+        cache_ttl_sec: float = 30.0,
+        min_write_interval_sec: float = DEFAULT_MIN_WRITE_INTERVAL_SEC,
+    ) -> None:
         self._lock = threading.Lock()
         self._cache_ttl = cache_ttl_sec
+        self._min_write_interval = max(
+            DEFAULT_MIN_WRITE_INTERVAL_SEC, float(min_write_interval_sec)
+        )
         self._last_read_ts = 0.0
+        self._last_write_ts: Dict[int, float] = {}
         self._av: Optional[int] = None
         self._backend: Optional[_IOKitDDC] = None
         self._state: Dict[str, Any] = {
@@ -218,6 +267,9 @@ class DDCController:
             return self._get_vcp_locked(code, retries=retries)
 
     def _get_vcp_locked(self, code: int, retries: int = 3) -> Optional[Tuple[int, int]]:
+        if isinstance(code, bool) or not isinstance(code, int) or code not in ALLOWED_VCP_CODES:
+            LOG.warning("Blocked DDC/CI read for disallowed VCP code: %r", code)
+            return None
         av = self._ensure_av()
         if not av or self._backend is None:
             return None
@@ -242,10 +294,45 @@ class DDCController:
             time.sleep(0.05)
         return None
 
-    def set_vcp(self, code: int, value: int, retries: int = 3) -> bool:
-        """Write a 16-bit VCP value with standard DDC/CI retries."""
+    def set_vcp_checked(self, code: int, value: int, retries: int = 3) -> Tuple[bool, str]:
+        """Validate, rate-limit, and write a 16-bit VCP value safely."""
         with self._lock:
-            return self._set_vcp_locked(code, value, retries=retries)
+            return self._set_vcp_checked_locked(code, value, retries=retries)
+
+    def _set_vcp_checked_locked(
+        self, code: int, value: int, retries: int = 3
+    ) -> Tuple[bool, str]:
+        ok_v, reason = validate_vcp_write(code, value)
+        if not ok_v:
+            LOG.warning("Blocked DDC/CI write VCP 0x%02X=%r (%s)", code, value, reason)
+            return False, reason
+
+        now = time.monotonic()
+        cooldown = max(
+            self._min_write_interval, VCP_COOLDOWN_SEC.get(code, self._min_write_interval)
+        )
+        last_ts = self._last_write_ts.get(code)
+        if last_ts is not None and (now - last_ts) < cooldown:
+            LOG.debug(
+                "Rate-limited DDC/CI write VCP 0x%02X=%d (%.2fs < %.2fs)",
+                code,
+                value,
+                now - last_ts,
+                cooldown,
+            )
+            return False, "rate_limited"
+
+        av = self._ensure_av()
+        if not av or self._backend is None:
+            return False, "ddc_unavailable"
+
+        self._last_write_ts[code] = time.monotonic()
+        ok = self._set_vcp_locked(code, value, retries=retries)
+        return (True, "ok") if ok else (False, "i2c_write_failed")
+
+    def set_vcp(self, code: int, value: int, retries: int = 3) -> bool:
+        """Write a 16-bit VCP value with validation, rate-limiting, and retries."""
+        return self.set_vcp_checked(code, value, retries=retries)[0]
 
     def _set_vcp_locked(self, code: int, value: int, retries: int = 3) -> bool:
         av = self._ensure_av()
@@ -307,12 +394,21 @@ class DDCController:
             return dict(self._state)
 
     def set_input(self, code: int) -> Tuple[bool, str]:
-        ok = self.set_vcp(VCP_INPUT_SOURCE, code)
+        ok_v, reason = validate_vcp_write(VCP_INPUT_SOURCE, code)
+        if not ok_v:
+            return False, reason
+        name = INPUT_CODE_TO_NAME.get(code, f"0x{code:02X}")
+        cur = self.get_vcp(VCP_INPUT_SOURCE)
+        cur_code = cur[0] if cur else self._state.get("input_code")
+        if cur_code == code:
+            return True, f"{name} (unchanged)"
+        ok, err_reason = self.set_vcp_checked(VCP_INPUT_SOURCE, code)
         if ok:
             with self._lock:
                 self._state["input_code"] = code
-                self._state["input"] = INPUT_CODE_TO_NAME.get(code, f"0x{code:02X}")
-        return ok, INPUT_CODE_TO_NAME.get(code, f"0x{code:02X}")
+                self._state["input"] = name
+            return True, name
+        return False, err_reason
 
     def toggle_input(self, primary: int = INPUT_USBC, secondary: int = INPUT_HDMI1) -> Tuple[bool, str]:
         cur = self.get_vcp(VCP_INPUT_SOURCE)
@@ -322,39 +418,55 @@ class DDCController:
 
     def adjust_vcp(self, code: int, field: str, delta: int, lo: int = 0, hi: int = 100) -> Tuple[bool, str]:
         cur = self.get_vcp(code)
-        base = cur[0] if cur else (self._state.get(field) if self._state.get(field) is not None else 50)
+        if cur is not None:
+            base = cur[0]
+            has_known = True
+        elif self._state.get(field) is not None:
+            base = int(self._state[field])
+            has_known = True
+        else:
+            base = 50
+            has_known = False
         new_val = max(lo, min(hi, int(base) + delta))
-        ok = self.set_vcp(code, new_val)
+        if has_known and new_val == int(base):
+            return True, f"{field}={new_val} (unchanged)"
+        ok, err_reason = self.set_vcp_checked(code, new_val)
         if ok:
             with self._lock:
                 self._state[field] = new_val
-        return ok, f"{field}={new_val}"
+            return True, f"{field}={new_val}"
+        return False, err_reason
 
     def toggle_mute(self) -> Tuple[bool, str]:
         cur = self.get_vcp(VCP_AUDIO_MUTE)
         currently_muted = (cur[0] == 1) if cur else bool(self._state.get("muted"))
         new_code = 2 if currently_muted else 1
-        ok = self.set_vcp(VCP_AUDIO_MUTE, new_code)
+        ok, err_reason = self.set_vcp_checked(VCP_AUDIO_MUTE, new_code)
         if ok:
             with self._lock:
                 self._state["muted"] = (new_code == 1)
-        return ok, "muted" if new_code == 1 else "unmuted"
+            return True, "muted" if new_code == 1 else "unmuted"
+        return False, err_reason
 
     def cycle_preset(self) -> Tuple[bool, str]:
         cur = self.get_vcp(VCP_COLOR_PRESET)
         cur_code = cur[0] if cur else self._state.get("preset_code")
         idx = PRESET_CYCLE.index(cur_code) if cur_code in PRESET_CYCLE else -1
         nxt = PRESET_CYCLE[(idx + 1) % len(PRESET_CYCLE)]
-        ok = self.set_vcp(VCP_COLOR_PRESET, nxt)
+        name = PRESET_NAMES.get(nxt, f"0x{nxt:02X}")
+        if cur_code == nxt:
+            return True, f"{name} (unchanged)"
+        ok, err_reason = self.set_vcp_checked(VCP_COLOR_PRESET, nxt)
         if ok:
             with self._lock:
                 self._state["preset_code"] = nxt
-                self._state["preset"] = PRESET_NAMES.get(nxt, f"0x{nxt:02X}")
-        return ok, PRESET_NAMES.get(nxt, f"0x{nxt:02X}")
+                self._state["preset"] = name
+            return True, name
+        return False, err_reason
 
     def standby(self) -> Tuple[bool, str]:
-        ok = self.set_vcp(VCP_POWER_MODE, 0x04)
-        return ok, "standby"
+        ok, err_reason = self.set_vcp_checked(VCP_POWER_MODE, POWER_STANDBY)
+        return (True, "standby") if ok else (False, err_reason)
 
 
 def main() -> int:
