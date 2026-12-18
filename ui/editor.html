@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orbis Deck Board Editor</title>
+  <style>
+    :root {
+      --bg: #050505;
+      --card: #0b0b0b;
+      --border: #25221d;
+      --fg: #e8e4dc;
+      --mid: #9c968a;
+      --accent: #e0a458;
+      --ok: #6ab07e;
+      --warn: #d96b5c;
+      --mono: ui-monospace, "SF Mono", "Roboto Mono", monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      padding: 28px 20px 48px;
+      max-width: 920px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 22px;
+      gap: 12px;
+    }
+    h1 {
+      font-family: var(--mono);
+      font-size: 1.15rem;
+      letter-spacing: 0.16em;
+      color: var(--accent);
+    }
+    .sub {
+      color: var(--mid);
+      font-size: 0.85rem;
+      margin-top: 4px;
+    }
+    .btn {
+      background: #14120f;
+      border: 1px solid #353028;
+      color: var(--fg);
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      padding: 8px 14px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .btn-primary {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: #1c150c;
+    }
+    .btn-warn {
+      border-color: #4a2621;
+      color: var(--warn);
+    }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 18px;
+    }
+    h2 {
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      letter-spacing: 0.14em;
+      color: var(--mid);
+      margin-bottom: 12px;
+    }
+    .list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+    .row {
+      display: grid;
+      grid-template-columns: 140px 1fr auto auto auto;
+      gap: 8px;
+      align-items: center;
+    }
+    input {
+      background: #050505;
+      border: 1px solid var(--border);
+      color: var(--fg);
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      padding: 8px 10px;
+      border-radius: 6px;
+      width: 100%;
+    }
+    input:focus { outline: none; border-color: var(--accent); }
+    .status {
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      color: var(--mid);
+      min-height: 20px;
+    }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--warn); }
+    .actions-bar { display: flex; align-items: center; gap: 10px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>ORBIS · BOARD EDITOR</h1>
+      <div class="sub">Localhost-only Mac Deck configurator · Changes push live to Honor 7X</div>
+    </div>
+    <div class="actions-bar">
+      <button class="btn" id="btn-reload" type="button">RELOAD</button>
+      <button class="btn btn-primary" id="btn-save" type="button">SAVE & SYNC</button>
+    </div>
+  </header>
+
+  <div id="status" class="status" style="margin-bottom: 14px;">Loading deck.json...</div>
+
+  <section>
+    <h2>MAC APPS (PAGE 0 · UP TO 8 SHOWN)</h2>
+    <div id="apps-list" class="list"></div>
+    <button class="btn" id="add-app" type="button">+ ADD APP</button>
+  </section>
+
+  <section>
+    <h2>WORKSPACE URLS (PAGE 1 · HTTPS/HTTP ONLY)</h2>
+    <div id="urls-list" class="list"></div>
+    <button class="btn" id="add-url" type="button">+ ADD URL</button>
+  </section>
+
+  <script>
+    (function () {
+      let deck = { apps: [], urls: [], quick_actions: [] };
+      const statusEl = document.getElementById("status");
+
+      function setStatus(msg, cls) {
+        statusEl.textContent = msg;
+        statusEl.className = "status" + (cls ? " " + cls : "");
+      }
+
+      function slugify(prefix, text, used) {
+        const base = (prefix + "_" + String(text || "item").toLowerCase().replace(/[^a-z0-9]+/g, "_")).slice(0, 26).replace(/^_+|_+$/g, "");
+        let cand = base || prefix;
+        let idx = 2;
+        while (used.has(cand)) {
+          cand = `${base.slice(0, 24)}_${idx++}`;
+        }
+        used.add(cand);
+        return cand;
+      }
+
+      function renderList(containerId, items, fieldKey, placeholder) {
+        const root = document.getElementById(containerId);
+        root.innerHTML = "";
+        items.forEach((item, idx) => {
+          const row = document.createElement("div");
+          row.className = "row";
+
+          const inpLabel = document.createElement("input");
+          inpLabel.value = item.label || "";
+          inpLabel.maxLength = 20;
+          inpLabel.placeholder = "BUTTON LABEL";
+          inpLabel.addEventListener("input", (e) => { item.label = e.target.value; });
+
+          const inpVal = document.createElement("input");
+          inpVal.value = item[fieldKey] || "";
+          inpVal.placeholder = placeholder;
+          inpVal.addEventListener("input", (e) => { item[fieldKey] = e.target.value; });
+
+          const btnUp = document.createElement("button");
+          btnUp.type = "button";
+          btnUp.className = "btn";
+          btnUp.textContent = "UP";
+          btnUp.disabled = idx === 0;
+          btnUp.addEventListener("click", () => {
+            const tmp = items[idx - 1];
+            items[idx - 1] = items[idx];
+            items[idx] = tmp;
+            renderAll();
+          });
+
+          const btnDown = document.createElement("button");
+          btnDown.type = "button";
+          btnDown.className = "btn";
+          btnDown.textContent = "DN";
+          btnDown.disabled = idx === items.length - 1;
+          btnDown.addEventListener("click", () => {
+            const tmp = items[idx + 1];
+            items[idx + 1] = items[idx];
+            items[idx] = tmp;
+            renderAll();
+          });
+
+          const btnDel = document.createElement("button");
+          btnDel.type = "button";
+          btnDel.className = "btn btn-warn";
+          btnDel.textContent = "DEL";
+          btnDel.addEventListener("click", () => {
+            items.splice(idx, 1);
+            renderAll();
+          });
+
+          row.appendChild(inpLabel);
+          row.appendChild(inpVal);
+          row.appendChild(btnUp);
+          row.appendChild(btnDown);
+          row.appendChild(btnDel);
+          root.appendChild(row);
+        });
+      }
+
+      function renderAll() {
+        renderList("apps-list", deck.apps || [], "app", "Exact macOS App Name (e.g. Terminal)");
+        renderList("urls-list", deck.urls || [], "url", "https://...");
+      }
+
+      async function loadDeck() {
+        try {
+          const res = await fetch("/api/deck", { cache: "no-store" });
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          deck = await res.json();
+          renderAll();
+          setStatus("Loaded " + deck.apps.length + " apps, " + deck.urls.length + " URLs.", "ok");
+        } catch (err) {
+          setStatus("Load failed: " + err.message, "err");
+        }
+      }
+
+      async function saveDeck() {
+        const used = new Set((deck.quick_actions || []).map((q) => q.id));
+        const cleanApps = (deck.apps || []).map((a) => ({
+          id: a.id && /^[a-z0-9_-]{1,32}$/.test(a.id) && !used.has(a.id) ? (used.add(a.id), a.id) : slugify("app", a.label || a.app, used),
+          label: String(a.label || "").trim().toUpperCase(),
+          app: String(a.app || "").trim(),
+        }));
+        const cleanUrls = (deck.urls || []).map((u) => ({
+          id: u.id && /^[a-z0-9_-]{1,32}$/.test(u.id) && !used.has(u.id) ? (used.add(u.id), u.id) : slugify("url", u.label, used),
+          label: String(u.label || "").trim().toUpperCase(),
+          url: String(u.url || "").trim(),
+        }));
+
+        const payload = { apps: cleanApps, urls: cleanUrls, quick_actions: deck.quick_actions || [] };
+        try {
+          const res = await fetch("/api/deck", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            setStatus("Validation error: " + (data.error || res.status), "err");
+            return;
+          }
+          deck = data.deck;
+          renderAll();
+          setStatus("Saved & synced live to Honor 7X!", "ok");
+        } catch (err) {
+          setStatus("Save failed: " + err.message, "err");
+        }
+      }
+
+      document.getElementById("add-app").addEventListener("click", () => {
+        deck.apps.push({ id: "", label: "NEW APP", app: "Finder" });
+        renderAll();
+      });
+      document.getElementById("add-url").addEventListener("click", () => {
+        deck.urls.push({ id: "", label: "NEW LINK", url: "https://github.com" });
+        renderAll();
+      });
+      document.getElementById("btn-reload").addEventListener("click", loadDeck);
+      document.getElementById("btn-save").addEventListener("click", saveDeck);
+
+      loadDeck();
+    })();
+  </script>
+</body>
+</html>

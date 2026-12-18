@@ -38,7 +38,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from ddc_controller import (
     DDCController,
@@ -74,6 +74,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 UI_DIR = (ROOT_DIR / "ui").resolve()
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.default.json"
 LOCAL_CONFIG_PATH = Path(__file__).resolve().parent / "config.local.json"
+DEFAULT_DECK_PATH = Path(__file__).resolve().parent / "deck.default.json"
+LOCAL_DECK_PATH = Path(__file__).resolve().parent / "deck.local.json"
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -83,6 +85,82 @@ LAN_HARD_BLOCKED_ACTIONS = frozenset(
 )
 LAN_AUTH_MAX_FAILURES = 10
 LAN_AUTH_WINDOW_SEC = 60.0
+
+DECK_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+DECK_APP_RE = re.compile(r"^[A-Za-z0-9 ._-]{1,64}$")
+SAFE_QUICK_ACTIONS = frozenset(
+    {"mac_screenshot", "mac_mission_control", "mac_sound_prefs"}
+)
+
+
+def validate_deck_config(raw: Any) -> Tuple[bool, Any]:
+    """Validate configurable Deck JSON structure strictly against injection/abuse."""
+    if not isinstance(raw, dict):
+        return False, "deck_must_be_object"
+
+    clean: Dict[str, List[Dict[str, str]]] = {}
+    limits = (("apps", 24), ("urls", 24), ("quick_actions", 16))
+    for section, max_items in limits:
+        items = raw.get(section, [])
+        if not isinstance(items, list) or len(items) > max_items:
+            return False, f"invalid_{section}_list"
+        seen_ids: Set[str] = set()
+        out_items: List[Dict[str, str]] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                return False, f"invalid_{section}_entry"
+            item_id = str(entry.get("id", "")).strip()
+            label = str(entry.get("label", "")).strip()
+            if not DECK_ID_RE.match(item_id) or item_id in seen_ids:
+                return False, f"invalid_id:{item_id}"
+            if not (1 <= len(label) <= 20):
+                return False, f"invalid_label:{item_id}"
+            seen_ids.add(item_id)
+
+            if section == "apps":
+                app_name = str(entry.get("app", "")).strip()
+                if not DECK_APP_RE.match(app_name):
+                    return False, f"invalid_app:{item_id}"
+                out_items.append({"id": item_id, "label": label, "app": app_name})
+            elif section == "urls":
+                raw_url = str(entry.get("url", "")).strip()
+                if len(raw_url) > 512:
+                    return False, f"url_too_long:{item_id}"
+                parsed = urlparse(raw_url)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    return False, f"invalid_url_scheme:{item_id}"
+                out_items.append({"id": item_id, "label": label, "url": raw_url})
+            else:
+                act = str(entry.get("action", "")).strip()
+                app_name = str(entry.get("app", "")).strip()
+                if act and not app_name:
+                    if act not in SAFE_QUICK_ACTIONS:
+                        return False, f"disallowed_quick_action:{act}"
+                    out_items.append({"id": item_id, "label": label, "action": act})
+                elif app_name and not act:
+                    if not DECK_APP_RE.match(app_name):
+                        return False, f"invalid_app:{item_id}"
+                    out_items.append({"id": item_id, "label": label, "app": app_name})
+                else:
+                    return False, f"invalid_quick_entry:{item_id}"
+        clean[section] = out_items
+    return True, clean
+
+
+def load_deck_config(local_path: Path = LOCAL_DECK_PATH) -> Dict[str, List[Dict[str, str]]]:
+    """Load validated Deck buttons from deck.local.json or deck.default.json."""
+    for candidate in (local_path, DEFAULT_DECK_PATH):
+        if candidate.is_file():
+            try:
+                with candidate.open("r", encoding="utf-8") as fh:
+                    parsed = json.load(fh)
+                ok, result = validate_deck_config(parsed)
+                if ok:
+                    return result
+                LOG.warning("Invalid deck config in %s (%s); skipping", candidate, result)
+            except Exception as exc:
+                LOG.warning("Failed reading %s: %s", candidate, exc)
+    return {"apps": [], "urls": [], "quick_actions": []}
 
 LOG = logging.getLogger("orbis")
 
@@ -582,10 +660,17 @@ def resolve_adb_bin(configured: str, prefer_iriun_adb: bool = False) -> str:
 
 class OrbisBridge:
     def __init__(
-        self, cfg: Dict[str, Any], local_config_path: Path = LOCAL_CONFIG_PATH
+        self,
+        cfg: Dict[str, Any],
+        local_config_path: Path = LOCAL_CONFIG_PATH,
+        local_deck_path: Path = LOCAL_DECK_PATH,
     ) -> None:
         self.cfg = cfg
         self.local_config_path = local_config_path
+        self.local_deck_path = local_deck_path
+        self.deck_config: Dict[str, List[Dict[str, str]]] = load_deck_config(
+            self.local_deck_path
+        )
         webcam_uses_adb = bool(cfg.get("webcam_uses_adb", True))
         webcam_proc = str(
             cfg.get("webcam_process_name", cfg.get("camo_process_name", "IriunWebcam"))
@@ -736,6 +821,7 @@ class OrbisBridge:
                     is_deck = ser == self._deck_serial
                     if is_deck or not webcam_active:
                         await self._run_adb("shell", "input", "keyevent", "224", serial=ser, timeout=2.5)
+                        await self._run_adb("shell", "wm", "dismiss-keyguard", serial=ser, timeout=2.0)
                         orbis_comp = str(self.cfg.get("orbis_android_component", ""))
                         mode = "deck" if is_deck else "hud"
                         if await self._launch_android_component(orbis_comp, serial=ser, mode=mode):
@@ -1231,9 +1317,31 @@ exit 0
             self.lan_token and token and hmac.compare_digest(token, self.lan_token)
         )
 
+    def _lookup_deck_item(self, item_id: str) -> Optional[Dict[str, str]]:
+        for section in ("apps", "urls", "quick_actions"):
+            for entry in self.deck_config.get(section, []):
+                if entry.get("id") == item_id:
+                    return entry
+        return None
+
     async def execute_action(
         self, action: str, tier: str = "wired"
     ) -> Tuple[bool, str]:
+        if action.startswith("deck:"):
+            item_id = action.split(":", 1)[1].strip()
+            item = self._lookup_deck_item(item_id)
+            if item is None:
+                return False, "unknown_deck_item"
+            if "action" in item:
+                return await self.execute_action(item["action"], tier=tier)
+            if "app" in item:
+                rc, _, err = await run_cmd("open", "-a", item["app"], timeout=2.5)
+                return rc == 0, err.strip() or item["label"]
+            if "url" in item:
+                rc, _, err = await run_cmd("open", item["url"], timeout=2.5)
+                return rc == 0, err.strip() or item["label"]
+            return False, "unknown_deck_item"
+
         if tier == "lan":
             if self._is_hard_blocked_on_lan(action):
                 LOG.warning("Blocked restricted action '%s' from LAN client", action)
@@ -1299,6 +1407,22 @@ exit 0
             )
             return rc == 0, err.strip() or "ok"
 
+        if action == "mac_screenshot":
+            rc, _, err = await run_cmd("open", "-a", "Screenshot", timeout=2.0)
+            return rc == 0, err.strip() or "Screenshot"
+
+        if action == "mac_mission_control":
+            rc, _, err = await run_cmd("open", "-a", "Mission Control", timeout=2.0)
+            return rc == 0, err.strip() or "Mission Control"
+
+        if action == "mac_sound_prefs":
+            rc, _, err = await run_cmd(
+                "open",
+                "x-apple.systempreferences:com.apple.Sound-Settings.extension",
+                timeout=2.0,
+            )
+            return rc == 0, err.strip() or "Audio Settings"
+
         if action == "sleep_display":
             rc, _, err = await run_cmd("pmset", "displaysleepnow", timeout=2.0)
             return rc == 0, err.strip() or "ok"
@@ -1347,10 +1471,10 @@ exit 0
             return self.ddc.standby()
         return False, "unhandled_monitor_action"
 
-    async def _broadcast_latest(self) -> None:
-        if not self.clients or not self.latest_payload:
+    async def _broadcast_json(self, payload: Dict[str, Any]) -> None:
+        if not self.clients:
             return
-        msg = json.dumps(self.latest_payload, separators=(",", ":"))
+        msg = json.dumps(payload, separators=(",", ":"))
         stale = []
         for client in list(self.clients):
             try:
@@ -1360,6 +1484,11 @@ exit 0
         for client in stale:
             self.clients.discard(client)
             await client.close()
+
+    async def _broadcast_latest(self) -> None:
+        if not self.latest_payload:
+            return
+        await self._broadcast_json(self.latest_payload)
 
     async def broadcast_loop(self) -> None:
         interval = max(1.0, float(self.cfg.get("poll_interval_sec", 2.0)))
@@ -1442,8 +1571,69 @@ exit 0
             )
             return
 
+        if method == "POST" and path == "/api/deck":
+            if tier != "wired":
+                await self._send_http(writer, 403, "text/plain", b"Forbidden")
+                return
+            try:
+                content_len = int(headers.get("content-length", "0"))
+            except ValueError:
+                await self._send_http(writer, 400, "text/plain", b"Invalid Content-Length")
+                return
+            if content_len <= 0:
+                await self._send_http(writer, 400, "text/plain", b"Empty Body")
+                return
+            if content_len > 65536:
+                await self._send_http(writer, 413, "text/plain", b"Payload Too Large")
+                return
+            try:
+                raw_body = await asyncio.wait_for(
+                    reader.readexactly(content_len), timeout=5.0
+                )
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                await self._send_http(writer, 400, "text/plain", b"Invalid JSON")
+                return
+
+            ok_d, result = validate_deck_config(parsed)
+            if not ok_d:
+                await self._send_http(
+                    writer,
+                    400,
+                    "application/json",
+                    json.dumps({"ok": False, "error": result}).encode("utf-8"),
+                )
+                return
+
+            self.deck_config = result
+            with self.local_deck_path.open("w", encoding="utf-8") as fh:
+                json.dump(self.deck_config, fh, indent=2)
+                fh.write("\n")
+            await self._broadcast_json({"type": "deck_update", "deck": self.deck_config})
+            await self._send_http(
+                writer,
+                200,
+                "application/json",
+                json.dumps({"ok": True, "deck": self.deck_config}).encode("utf-8"),
+            )
+            return
+
         if method != "GET":
             await self._send_http(writer, 405, "text/plain", b"Method Not Allowed")
+            return
+
+        if path == "/editor":
+            if tier != "wired":
+                await self._send_http(writer, 403, "text/plain", b"Forbidden")
+                return
+            await self._serve_static(writer, "/editor.html", extra_headers=extra_headers)
+            return
+
+        if path == "/api/deck":
+            body = json.dumps(self.deck_config).encode("utf-8")
+            await self._send_http(
+                writer, 200, "application/json", body, extra_headers=extra_headers
+            )
             return
 
         if path == "/api/pair-info":
@@ -1514,6 +1704,9 @@ exit 0
                 },
             }
             await client.send_text(json.dumps(hello, separators=(",", ":")))
+            await client.send_text(
+                json.dumps({"type": "deck_update", "deck": self.deck_config}, separators=(",", ":"))
+            )
             if self.latest_payload:
                 await client.send_text(
                     json.dumps(self.latest_payload, separators=(",", ":"))
@@ -1576,10 +1769,12 @@ exit 0
     ) -> None:
         reasons = {
             200: "OK",
+            400: "Bad Request",
             401: "Unauthorized",
             403: "Forbidden",
             404: "Not Found",
             405: "Method Not Allowed",
+            413: "Payload Too Large",
             429: "Too Many Requests",
         }
         header_lines = [
@@ -1610,8 +1805,6 @@ exit 0
         host = str(self.cfg.get("host", "127.0.0.1"))
         port = int(self.cfg.get("port", 8765))
 
-        await self.collect_snapshot()
-
         server = await asyncio.start_server(
             lambda r, w: self.handle_client(r, w, tier="wired"), host, port
         )
@@ -1629,6 +1822,8 @@ exit 0
                 lan_host,
                 lan_port,
             )
+
+        await self.collect_snapshot()
 
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):

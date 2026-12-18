@@ -4,11 +4,13 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -39,6 +41,8 @@ import android.webkit.WebViewClient;
 public class MainActivity extends Activity implements SensorEventListener {
 
     private static final String ORBIS_BASE_URL = "http://127.0.0.1:8765/";
+    private static final String PREFS_NAME = "orbis_prefs";
+    private static final String PREF_SAVED_URL = "saved_url";
     private static final float FALLBACK_BRIGHTNESS = 0.20f;
     private static final long RETRY_DELAY_MS = 3000L;
     private static final long WAITING_SLEEP_TIMEOUT_MS = 20000L;
@@ -49,6 +53,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private String targetUrl = ORBIS_BASE_URL;
+    private String targetOrigin = "http://127.0.0.1:8765";
     private boolean autoBrightnessEnabled = true;
     private float minBrightnessCap = 0.08f;  // ~35 nits dark room floor
     private float maxBrightnessCap = 0.42f;  // ~180 nits hard OLED safety cap
@@ -116,7 +121,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (url != null && url.startsWith(ORBIS_BASE_URL)) {
+                if (url != null && targetOrigin != null && url.startsWith(targetOrigin)) {
                     waitingForBridge = false;
                     handler.removeCallbacks(retryLoad);
                     handler.removeCallbacks(releaseWakeOnOffline);
@@ -138,16 +143,102 @@ public class MainActivity extends Activity implements SensorEventListener {
 
         setContentView(webView);
         applyImmersiveMode();
-        targetUrl = resolveUrlFromIntent(getIntent());
+        updateTargetUrl(resolveUrlFromIntent(getIntent()));
         webView.loadUrl(targetUrl);
     }
 
+    private void updateTargetUrl(String url) {
+        targetUrl = url;
+        targetOrigin = extractOrigin(url);
+        if (!url.startsWith(ORBIS_BASE_URL)) {
+            maxBrightnessCap = 0.35f;
+        } else {
+            maxBrightnessCap = 0.42f;
+        }
+    }
+
+    private static String extractOrigin(String rawUrl) {
+        try {
+            Uri uri = Uri.parse(rawUrl);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            int port = uri.getPort();
+            if (scheme == null || host == null) {
+                return ORBIS_BASE_URL;
+            }
+            return port > 0 ? (scheme + "://" + host + ":" + port) : (scheme + "://" + host);
+        } catch (Exception e) {
+            return ORBIS_BASE_URL;
+        }
+    }
+
+    private static boolean isAllowedLocalOrPrivateUrl(String rawUrl) {
+        if (rawUrl == null) {
+            return false;
+        }
+        try {
+            Uri uri = Uri.parse(rawUrl.trim());
+            if (!"http".equalsIgnoreCase(uri.getScheme())) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) {
+                return false;
+            }
+            if ("localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)) {
+                return true;
+            }
+            String[] parts = host.split("\\.");
+            if (parts.length != 4) {
+                return false;
+            }
+            int[] octets = new int[4];
+            for (int i = 0; i < 4; i++) {
+                int v = Integer.parseInt(parts[i]);
+                if (v < 0 || v > 255) {
+                    return false;
+                }
+                octets[i] = v;
+            }
+            if (octets[0] == 10) {
+                return true;
+            }
+            if (octets[0] == 192 && octets[1] == 168) {
+                return true;
+            }
+            return octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private String resolveUrlFromIntent(Intent intent) {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (intent != null) {
+            if (intent.getBooleanExtra("reset_url", false)) {
+                prefs.edit().remove(PREF_SAVED_URL).apply();
+            }
+            String rawUrl = intent.getStringExtra("url");
+            if (rawUrl != null && isAllowedLocalOrPrivateUrl(rawUrl)) {
+                String clean = rawUrl.trim();
+                prefs.edit().putString(PREF_SAVED_URL, clean).apply();
+                return clean;
+            }
             String mode = intent.getStringExtra("mode");
             if ("deck".equalsIgnoreCase(mode)) {
+                String saved = prefs.getString(PREF_SAVED_URL, null);
+                if (saved != null && isAllowedLocalOrPrivateUrl(saved)) {
+                    return saved;
+                }
                 return ORBIS_BASE_URL + "?mode=deck";
             }
+            if ("hud".equalsIgnoreCase(mode)) {
+                return ORBIS_BASE_URL;
+            }
+        }
+        String saved = prefs.getString(PREF_SAVED_URL, null);
+        if (saved != null && isAllowedLocalOrPrivateUrl(saved)) {
+            return saved;
         }
         return ORBIS_BASE_URL;
     }
@@ -158,22 +249,30 @@ public class MainActivity extends Activity implements SensorEventListener {
         setIntent(intent);
         String nextUrl = resolveUrlFromIntent(intent);
         if (!nextUrl.equals(targetUrl)) {
-            targetUrl = nextUrl;
+            updateTargetUrl(nextUrl);
             if (webView != null) {
                 webView.loadUrl(targetUrl);
             }
         }
     }
 
+    private static String sanitizeDisplayUrl(String rawUrl) {
+        if (rawUrl == null) {
+            return ORBIS_BASE_URL;
+        }
+        return rawUrl.replaceAll("([?&]token=)[^&]+", "$1***");
+    }
+
     private void showWaitingScreen() {
         boolean firstWait = !waitingForBridge;
         waitingForBridge = true;
+        String safeEndpoint = sanitizeDisplayUrl(targetOrigin);
         String html =
                 "<!DOCTYPE html><html><body style='margin:0;background:#000;color:#6e6a61;"
                         + "font-family:monospace;height:100vh;display:flex;flex-direction:column;"
                         + "align-items:center;justify-content:center;gap:12px;text-align:center;'>"
                         + "<div style='color:#d9a45b;letter-spacing:0.28em;font-size:22px;'>ORBIS</div>"
-                        + "<div style='font-size:14px;'>Waiting for Mac USB bridge (127.0.0.1:8765)</div>"
+                        + "<div style='font-size:14px;'>Waiting for Mac bridge (" + safeEndpoint + ")</div>"
                         + "<div style='font-size:12px;color:#4a4842;'>Screen will auto-sleep if Mac is off</div>"
                         + "</body></html>";
         webView.loadDataWithBaseURL("about:blank", html, "text/html", "UTF-8", null);

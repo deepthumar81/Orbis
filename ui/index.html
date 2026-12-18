@@ -10,121 +10,223 @@
 </head>
 <body>
   <div id="burnin-stage" class="stage">
-    <main id="layout-grid" class="grid">
-      <!-- Primary Column: Giant Clock + Studio Mac Telemetry -->
-      <section class="col col-primary">
-        <header class="clock-block">
-          <div class="clock-row">
-            <span id="clock-hm" class="clock-hm">--:--</span>
-            <span id="clock-ampm" class="clock-ampm">--</span>
-          </div>
-          <div id="clock-date" class="clock-date">--- · --- -- · ----</div>
-        </header>
+    <div id="pager-track" class="pager-track" aria-label="Orbis Workspace Pages">
+      <!-- HUD / Telemetry Page (Page 0 in HUD mode, Page 2 in Deck mode) -->
+      <section class="page page-hud" data-page-key="hud" data-page-title="HUD" data-deck-title="TELEMETRY">
+        <main id="layout-grid" class="grid">
+          <section class="col col-primary">
+            <header class="clock-block">
+              <div class="clock-row">
+                <span id="clock-hm" class="clock-hm">--:--</span>
+                <span id="clock-ampm" class="clock-ampm">--</span>
+              </div>
+              <div id="clock-date" class="clock-date">--- · --- -- · ----</div>
+            </header>
 
-        <section class="telemetry-panel" aria-label="Mac System Telemetry">
-          <div class="metric-row">
-            <div class="metric-head">
-              <span class="metric-label">CPU</span>
-              <span id="stat-cpu" class="metric-val">--%</span>
-            </div>
-            <div class="bar-track"><div id="bar-cpu" class="bar-fill bar-cpu"></div></div>
-          </div>
+            <section class="telemetry-panel" aria-label="Mac System Telemetry">
+              <div class="metric-row">
+                <div class="metric-head">
+                  <span class="metric-label">CPU</span>
+                  <span id="stat-cpu" class="metric-val">--%</span>
+                </div>
+                <div class="bar-track"><div id="bar-cpu" class="bar-fill bar-cpu"></div></div>
+              </div>
 
-          <div class="metric-row">
-            <div class="metric-head">
-              <span class="metric-label">RAM</span>
-              <span id="stat-ram" class="metric-val">-- / -- GB</span>
-            </div>
-            <div class="bar-track"><div id="bar-ram" class="bar-fill bar-ram"></div></div>
-          </div>
+              <div class="metric-row">
+                <div class="metric-head">
+                  <span class="metric-label">RAM</span>
+                  <span id="stat-ram" class="metric-val">-- / -- GB</span>
+                </div>
+                <div class="bar-track"><div id="bar-ram" class="bar-fill bar-ram"></div></div>
+              </div>
 
-          <div class="metric-split">
-            <div class="mini-metric">
-              <span class="metric-label">NET</span>
-              <span id="stat-net" class="metric-val-sm">↓0K ↑0K</span>
-            </div>
-            <div class="mini-metric">
-              <span class="metric-label">APP</span>
-              <span id="stat-app" class="metric-val-sm">--</span>
-            </div>
-          </div>
+              <div class="metric-split">
+                <div class="mini-metric">
+                  <span class="metric-label">NET</span>
+                  <span id="stat-net" class="metric-val-sm">↓0K ↑0K</span>
+                </div>
+                <div class="mini-metric">
+                  <span class="metric-label">APP</span>
+                  <span id="stat-app" class="metric-val-sm">--</span>
+                </div>
+              </div>
 
-          <div class="media-line">
-            <span id="media-dot" class="status-dot" aria-hidden="true"></span>
-            <span id="media-text" class="media-text">MEDIA STANDBY</span>
-          </div>
-        </section>
+              <div class="media-line">
+                <span id="media-dot" class="status-dot" aria-hidden="true"></span>
+                <span id="media-text" class="media-text">MEDIA STANDBY</span>
+              </div>
+            </section>
+          </section>
+
+          <section class="col col-secondary">
+            <div id="hud-calendar" class="hud-calendar">
+              <div class="cal-header">
+                <span id="cal-title" class="cal-title">--- ----</span>
+              </div>
+              <div class="cal-weekdays" aria-hidden="true">
+                <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span>
+              </div>
+              <div id="cal-days" class="cal-days" role="grid" aria-label="Month Calendar"></div>
+            </div>
+            <div id="deck-bat-hint" class="deck-hint hidden"></div>
+          </section>
+        </main>
       </section>
 
-      <!-- Secondary Column: Large Glanceable Month Calendar (HUD) OR Monitor & Mac Touch Deck (?mode=deck) -->
-      <section class="col col-secondary">
-        <div id="hud-calendar" class="hud-calendar">
-          <div class="cal-header">
-            <span id="cal-title" class="cal-title">--- ----</span>
+      <!-- Wired Monitor DDC/CI Page (Moto G31 Tier 1 ONLY; hidden on LAN) -->
+      <section class="page page-monitor" data-page-key="monitor" data-page-title="MONITOR">
+        <div id="monitor-controls" class="panel-col">
+          <div class="deck-head">
+            <span class="deck-title">MONITOR DDC/CI · TIER 1 WIRED</span>
+            <span id="mon-readout" class="deck-meta">SCANNING...</span>
           </div>
-          <div class="cal-weekdays" aria-hidden="true">
-            <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span>
+
+          <div class="deck-grid-4">
+            <button class="ctrl-btn" data-action="monitor_input_usbc" data-input="USB-C" type="button">USB-C</button>
+            <button class="ctrl-btn" data-action="monitor_input_hdmi1" data-input="HDMI 1" type="button">HDMI 1</button>
+            <button class="ctrl-btn" data-action="monitor_input_hdmi2" data-input="HDMI 2" type="button">HDMI 2</button>
+            <button class="ctrl-btn" data-action="monitor_input_dp" data-input="DP" type="button">DP</button>
           </div>
-          <div id="cal-days" class="cal-days" role="grid" aria-label="Month Calendar"></div>
+
+          <div class="deck-grid-4">
+            <button class="ctrl-btn" data-action="monitor_brightness_down" type="button">BRT −</button>
+            <button class="ctrl-btn" data-action="monitor_brightness_up" type="button">BRT +</button>
+            <button class="ctrl-btn" data-action="monitor_contrast_down" type="button">CON −</button>
+            <button class="ctrl-btn" data-action="monitor_contrast_up" type="button">CON +</button>
+          </div>
+
+          <div class="deck-grid-4">
+            <button class="ctrl-btn" data-action="monitor_volume_down" type="button">MON VOL −</button>
+            <button class="ctrl-btn" data-action="monitor_volume_up" type="button">MON VOL +</button>
+            <button class="ctrl-btn" data-action="monitor_mute" type="button">MON MUTE</button>
+            <button class="ctrl-btn" data-action="monitor_preset_cycle" type="button">PRESET</button>
+          </div>
+
+          <div class="split-ack-row">
+            <button class="ctrl-btn ctrl-warn standby-wide" data-action="monitor_standby" data-confirm="CONFIRM STANDBY?" type="button">STANDBY</button>
+            <div id="mon-ack" class="ack-pill">READY</div>
+          </div>
         </div>
+      </section>
 
-        <!-- Close-up Honor 7X Touch Deck (?mode=deck only) -->
-        <div id="deck-controls" class="deck-panel hidden" aria-label="Monitor and Mac Touch Controls">
-          <div class="deck-section">
+      <!-- Focus & System Power Page (HUD mode Page 2) -->
+      <section class="page page-focus" data-page-key="focus" data-page-title="FOCUS">
+        <div class="focus-grid">
+          <div class="focus-card">
             <div class="deck-head">
-              <span class="deck-title">MONITOR DDC/CI</span>
-              <span id="mon-readout" class="deck-meta">SCANNING...</span>
+              <span class="deck-title">POMODORO FOCUS</span>
+              <span id="pomo-hud-state" class="deck-meta">READY</span>
             </div>
+            <div id="pomo-hud-time" class="pomo-clock">25:00</div>
             <div class="deck-grid-4">
-              <button class="ctrl-btn" data-action="monitor_input_usbc" data-input="USB-C" type="button">USB-C</button>
-              <button class="ctrl-btn" data-action="monitor_input_hdmi1" data-input="HDMI 1" type="button">HDMI 1</button>
-              <button class="ctrl-btn" data-action="monitor_input_hdmi2" data-input="HDMI 2" type="button">HDMI 2</button>
-              <button class="ctrl-btn" data-action="monitor_input_dp" data-input="DP" type="button">DP</button>
-            </div>
-            <div class="deck-grid-4">
-              <button class="ctrl-btn" data-action="monitor_brightness_down" type="button">BRT −</button>
-              <button class="ctrl-btn" data-action="monitor_brightness_up" type="button">BRT +</button>
-              <button class="ctrl-btn" data-action="monitor_mute" type="button">MON MUTE</button>
-              <button class="ctrl-btn ctrl-warn" data-action="monitor_standby" data-confirm="CONFIRM?" type="button">STANDBY</button>
+              <button class="ctrl-btn" data-pomo="toggle" type="button">START</button>
+              <button class="ctrl-btn" data-pomo="work" type="button">25M</button>
+              <button class="ctrl-btn" data-pomo="break" type="button">5M</button>
+              <button class="ctrl-btn" data-pomo="reset" type="button">RESET</button>
             </div>
           </div>
 
+          <div class="focus-card">
+            <div class="deck-head">
+              <span class="deck-title">HOST & POWER</span>
+              <span id="focus-ack" class="deck-meta">PASSIVE</span>
+            </div>
+            <div class="focus-stats">
+              <div class="focus-stat-row">
+                <span class="metric-label">LOAD AVG</span>
+                <span id="stat-load" class="metric-val-sm">-- · -- · --</span>
+              </div>
+              <div class="focus-stat-row">
+                <span class="metric-label">BATTERY BYPASS</span>
+                <span id="focus-bat" class="metric-val-sm">--</span>
+              </div>
+              <div class="focus-stat-row">
+                <span class="metric-label">AMBIENT LUX / BRT</span>
+                <span id="focus-lux" class="metric-val-sm">--</span>
+              </div>
+            </div>
+            <button class="ctrl-btn ctrl-warn" data-action="sleep_display" data-confirm="CONFIRM SLEEP?" type="button">MAC DISPLAY SLEEP</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Deck Page 0: Media, Audio & Mac Apps (?mode=deck) -->
+      <section class="page page-deck hidden" data-page-key="deck" data-page-title="DECK">
+        <div id="deck-controls" class="panel-col">
           <div class="deck-section">
             <div class="deck-head">
               <span class="deck-title">MAC MEDIA & AUDIO</span>
               <span id="deck-ack" class="deck-meta">READY</span>
             </div>
-            <div class="deck-grid-4">
+            <div class="deck-grid-6">
               <button class="ctrl-btn" data-action="media_prev" type="button">PREV</button>
               <button class="ctrl-btn" data-action="media_play_pause" type="button">PLAY</button>
               <button class="ctrl-btn" data-action="media_next" type="button">NEXT</button>
-              <button class="ctrl-btn" data-action="volume_mute" type="button">MAC MUTE</button>
-            </div>
-            <div class="deck-grid-4">
               <button class="ctrl-btn" data-action="volume_down" type="button">VOL −</button>
               <button class="ctrl-btn" data-action="volume_up" type="button">VOL +</button>
-              <button class="ctrl-btn" data-action="monitor_preset_cycle" type="button">PRESET</button>
-              <button class="ctrl-btn ctrl-warn" data-action="sleep_display" type="button">LOCK/SLP</button>
+              <button class="ctrl-btn" data-action="volume_mute" type="button">MUTE</button>
             </div>
           </div>
 
-          <div id="deck-bat-hint" class="deck-hint hidden"></div>
+          <div class="deck-section">
+            <div class="deck-head">
+              <span class="deck-title">MAC APPS</span>
+              <span id="deck-app-now" class="deck-meta">ACTIVE: --</span>
+            </div>
+            <div id="deck-apps-grid" class="deck-grid-4"></div>
+          </div>
         </div>
       </section>
-    </main>
 
-    <!-- Bottom Studio Instrument Footer -->
+      <!-- Deck Page 1: Workspace URLs, Quick Functions & Pomodoro (?mode=deck) -->
+      <section class="page page-shortcuts hidden" data-page-key="shortcuts" data-page-title="SHORTCUTS">
+        <div class="panel-col">
+          <div class="deck-two-col">
+            <div class="deck-section">
+              <div class="deck-head">
+                <span class="deck-title">WORKSPACES & URLS</span>
+              </div>
+              <div id="deck-urls-grid" class="deck-grid-2"></div>
+            </div>
+            <div class="deck-section">
+              <div class="deck-head">
+                <span class="deck-title">MAC FUNCTIONS</span>
+                <span id="short-ack" class="deck-meta">READY</span>
+              </div>
+              <div id="deck-quick-grid" class="deck-grid-2"></div>
+            </div>
+          </div>
+
+          <div class="pomo-strip">
+            <span class="deck-title">POMODORO</span>
+            <span id="pomo-deck-time" class="pomo-strip-time">25:00</span>
+            <span id="pomo-deck-state" class="deck-meta">READY</span>
+            <div class="pomo-strip-btns">
+              <button class="ctrl-btn ctrl-sm" data-pomo="toggle" type="button">START</button>
+              <button class="ctrl-btn ctrl-sm" data-pomo="work" type="button">25M</button>
+              <button class="ctrl-btn ctrl-sm" data-pomo="break" type="button">5M</button>
+              <button class="ctrl-btn ctrl-sm" data-pomo="reset" type="button">RST</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Bottom Studio Instrument Footer with Page Dot Switcher -->
     <footer class="status-bar">
       <div class="status-left">
         <span id="bat-dot" class="status-dot dot-ok" aria-hidden="true"></span>
         <span id="phone-status">BAT --%</span>
       </div>
+
+      <nav id="pager-nav" class="pager-nav" aria-label="Page Switcher"></nav>
+
       <div class="status-right">
         <span id="lux-status">AUTO BRT</span>
         <span class="sep">|</span>
         <span id="camo-status">CAM READY</span>
         <span class="sep">|</span>
-        <span id="ws-status">USB CONNECTING</span>
+        <span id="ws-status">CONNECTING</span>
       </div>
     </footer>
   </div>

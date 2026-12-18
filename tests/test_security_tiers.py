@@ -54,15 +54,21 @@ def _make_cfg(tmp_dir: Path, **overrides) -> tuple[dict, Path]:
 
 
 async def _http_raw(
-    port: int, path: str, headers: dict[str, str] | None = None
+    port: int,
+    path: str,
+    headers: dict[str, str] | None = None,
+    method: str = "GET",
+    body: bytes = b"",
 ) -> tuple[int, dict[str, str], bytes]:
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
-        req_lines = [f"GET {path} HTTP/1.1", f"Host: 127.0.0.1:{port}"]
+        req_lines = [f"{method} {path} HTTP/1.1", f"Host: 127.0.0.1:{port}"]
+        if body:
+            req_lines.append(f"Content-Length: {len(body)}")
         for k, v in (headers or {}).items():
             req_lines.append(f"{k}: {v}")
         req_lines.extend(["Connection: close", "", ""])
-        writer.write("\r\n".join(req_lines).encode("ascii"))
+        writer.write("\r\n".join(req_lines).encode("ascii") + body)
         await writer.drain()
         raw = await asyncio.wait_for(reader.read(), timeout=3.0)
     finally:
@@ -113,7 +119,7 @@ async def _ws_read_server_text(reader: asyncio.StreamReader) -> str:
 
 class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
     async def test_private_ip_check(self) -> None:
-        self.assertTrue(ob.OrbisBridge._is_private_peer("192.168.29.5"))
+        self.assertTrue(ob.OrbisBridge._is_private_peer("192.168.1.5"))
         self.assertTrue(ob.OrbisBridge._is_private_peer("10.0.0.2"))
         self.assertTrue(ob.OrbisBridge._is_private_peer("127.0.0.1"))
         self.assertTrue(ob.OrbisBridge._is_private_peer("::ffff:192.168.1.50"))
@@ -134,7 +140,11 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                     "monitor_brightness_up",
                 ],
             )
-            bridge = ob.OrbisBridge(cfg, local_config_path=local_cfg)
+            bridge = ob.OrbisBridge(
+                cfg,
+                local_config_path=local_cfg,
+                local_deck_path=Path(td) / "deck.local.json",
+            )
             self.assertTrue(len(bridge.lan_token) >= 24)
             self.assertEqual(os.stat(local_cfg).st_mode & 0o777, 0o600)
 
@@ -173,7 +183,11 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
     async def test_loopback_http_cookie_ratelimit_pairinfo_and_ws(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg, local_cfg = _make_cfg(Path(td), lan_token="test-secret-token-123456")
-            bridge = ob.OrbisBridge(cfg, local_config_path=local_cfg)
+            bridge = ob.OrbisBridge(
+                cfg,
+                local_config_path=local_cfg,
+                local_deck_path=Path(td) / "deck.local.json",
+            )
             bridge.latest_payload = {"type": "telemetry", "ts": 1, "mac": {"awake": True}}
 
             srv_wired = await asyncio.start_server(
@@ -227,12 +241,12 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(st_pair_lan, 403)
 
-                with mock.patch.object(ob, "_detect_lan_ips", return_value=["192.168.29.154"]):
+                with mock.patch.object(ob, "_detect_lan_ips", return_value=["192.168.1.100"]):
                     st_pair_w, _, body_pair_w = await _http_raw(p_wired, "/api/pair-info")
                 self.assertEqual(st_pair_w, 200)
                 pair_json = json.loads(body_pair_w)
                 self.assertTrue(pair_json["lan_enabled"])
-                self.assertTrue(pair_json["pair_urls"][0].startswith("http://192.168.29.154:"))
+                self.assertTrue(pair_json["pair_urls"][0].startswith("http://192.168.1.100:"))
 
                 # 4. Authenticated Tier-2 WebSocket receives hello(lan, monitor_ddc=False) & blocks standby
                 ws_key = base64.b64encode(b"fedcba9876543210").decode("ascii")
@@ -258,6 +272,9 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(hello["type"], "hello")
                     self.assertEqual(hello["tier"], "lan")
                     self.assertFalse(hello["capabilities"]["monitor_ddc"])
+
+                    deck_msg = json.loads(await _ws_read_server_text(reader))
+                    self.assertEqual(deck_msg["type"], "deck_update")
 
                     telem = json.loads(await _ws_read_server_text(reader))
                     self.assertEqual(telem["type"], "telemetry")
@@ -289,6 +306,89 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                     p_lan, "/api/status?token=test-secret-token-123456"
                 )
                 self.assertEqual(st_429, 429)
+            finally:
+                srv_wired.close()
+                srv_lan.close()
+                await srv_wired.wait_closed()
+                await srv_lan.wait_closed()
+
+    async def test_deck_validation_editor_and_action_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg, local_cfg = _make_cfg(Path(td), lan_token="deck-test-token-123456")
+            local_deck = Path(td) / "deck.local.json"
+            bridge = ob.OrbisBridge(
+                cfg, local_config_path=local_cfg, local_deck_path=local_deck
+            )
+
+            # Invalid deck payloads rejected strictly
+            bad_url = {"apps": [], "urls": [{"id": "u1", "label": "X", "url": "file:///etc/passwd"}], "quick_actions": []}
+            ok_u, reason_u = ob.validate_deck_config(bad_url)
+            self.assertFalse(ok_u)
+            self.assertIn("invalid_url_scheme", reason_u)
+
+            bad_app = {"apps": [{"id": "a1", "label": "X", "app": "Terminal;rm -rf /"}], "urls": [], "quick_actions": []}
+            ok_a, reason_a = ob.validate_deck_config(bad_app)
+            self.assertFalse(ok_a)
+            self.assertIn("invalid_app", reason_a)
+
+            srv_wired = await asyncio.start_server(
+                lambda r, w: bridge.handle_client(r, w, tier="wired"), "127.0.0.1", 0
+            )
+            srv_lan = await asyncio.start_server(
+                lambda r, w: bridge.handle_client(r, w, tier="lan"), "127.0.0.1", 0
+            )
+            p_wired = srv_wired.sockets[0].getsockname()[1]
+            p_lan = srv_lan.sockets[0].getsockname()[1]
+            try:
+                # /editor and POST /api/deck blocked (403) on Tier-2 LAN even with valid token
+                st_ed_lan, _, _ = await _http_raw(p_lan, "/editor?token=deck-test-token-123456")
+                self.assertEqual(st_ed_lan, 403)
+
+                valid_deck = {
+                    "apps": [{"id": "app_term", "label": "TERM", "app": "Terminal"}],
+                    "urls": [{"id": "url_gh", "label": "GITHUB", "url": "https://github.com"}],
+                    "quick_actions": [{"id": "qa_shot", "label": "CAPTURE", "action": "mac_screenshot"}],
+                }
+                payload_bytes = json.dumps(valid_deck).encode("utf-8")
+                st_post_lan, _, _ = await _http_raw(
+                    p_lan,
+                    "/api/deck?token=deck-test-token-123456",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=payload_bytes,
+                )
+                self.assertEqual(st_post_lan, 403)
+
+                # /editor allowed on Tier-1 wired
+                st_ed_w, _, body_ed_w = await _http_raw(p_wired, "/editor")
+                self.assertEqual(st_ed_w, 200)
+                self.assertIn(b"BOARD EDITOR", body_ed_w)
+
+                # Invalid POST rejected 400 on wired
+                st_bad_w, _, _ = await _http_raw(
+                    p_wired,
+                    "/api/deck",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=json.dumps(bad_url).encode("utf-8"),
+                )
+                self.assertEqual(st_bad_w, 400)
+
+                # Valid POST saved on wired & reflected on GET /api/deck
+                st_ok_w, _, _ = await _http_raw(
+                    p_wired,
+                    "/api/deck",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=payload_bytes,
+                )
+                self.assertEqual(st_ok_w, 200)
+                self.assertTrue(local_deck.is_file())
+
+                with mock.patch.object(ob, "run_cmd", new=mock.AsyncMock(return_value=(0, "", ""))) as m_cmd:
+                    ok_act, _ = await bridge.execute_action("deck:app_term", tier="lan")
+                    self.assertTrue(ok_act)
+                    m_cmd.assert_awaited_once_with("open", "-a", "Terminal", timeout=2.5)
             finally:
                 srv_wired.close()
                 srv_lan.close()

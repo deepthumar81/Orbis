@@ -1,4 +1,4 @@
-/* Orbis Client Runtime (v0.2) — Studio Telemetry HUD, Auto-Sleep Disconnect Guard & Ambient Sensor Readout */
+/* Orbis Client Runtime (v0.4) — Multi-Page Swipeable HUD + Two-Tier Configurable Deck + Pomodoro */
 
 (function () {
   const MONTHS = [
@@ -7,14 +7,23 @@
   ];
   const DAYS_SHORT = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
   const OFFLINE_SLEEP_MS = 20000;
+  const HUD_IDLE_RETURN_MS = 20000;
 
   let lastRenderedDayKey = "";
   let ws = null;
   let reconnectTimer = null;
   let offlineSleepTimer = null;
+  let hudReturnTimer = null;
   let isDeckMode = false;
   let clientTier = "wired";
   let canControlMonitor = true;
+  let currentPageIdx = 0;
+
+  // Shared Pomodoro state
+  let pomoSecondsLeft = 25 * 60;
+  let pomoMode = "WORK";
+  let pomoRunning = false;
+  let pomoInterval = null;
 
   function pad2(n) {
     return String(n).padStart(2, "0");
@@ -48,6 +57,7 @@
   function renderCalendar(year, month) {
     const titleEl = document.getElementById("cal-title");
     const daysEl = document.getElementById("cal-days");
+    if (!titleEl || !daysEl) return;
     titleEl.textContent = `${MONTHS[month]} ${year}`;
     daysEl.innerHTML = "";
 
@@ -79,16 +89,16 @@
 
   function updateNativeSensorStatus() {
     const luxEl = document.getElementById("lux-status");
-    if (!luxEl || !window.OrbisNative) return;
+    const focusLuxEl = document.getElementById("focus-lux");
+    if (!window.OrbisNative) return;
     try {
-      const lux = window.OrbisNative.getAmbientLux?.();
-      const brt = window.OrbisNative.getBrightness?.();
+      const lux = typeof window.OrbisNative.getAmbientLux === "function" ? window.OrbisNative.getAmbientLux() : null;
+      const brt = typeof window.OrbisNative.getBrightness === "function" ? window.OrbisNative.getBrightness() : null;
       const brtPct = brt != null ? Math.round(brt * 100) : "--";
-      if (lux != null && lux >= 0) {
-        luxEl.textContent = `LUX ${Math.round(lux)} · BRT ${brtPct}%`;
-      } else {
-        luxEl.textContent = `BRT ${brtPct}%`;
-      }
+      const compactFooter = isDeckMode || window.innerWidth <= 780;
+      const fullText = lux != null && lux >= 0 ? `LUX ${Math.round(lux)} · BRT ${brtPct}%` : `BRT ${brtPct}%`;
+      if (luxEl) luxEl.textContent = compactFooter ? `BRT ${brtPct}%` : fullText;
+      if (focusLuxEl) focusLuxEl.textContent = fullText;
     } catch (_) {}
   }
 
@@ -116,7 +126,15 @@
 
     document.getElementById("stat-net").textContent =
       `↓${formatRate(net.down_kbps || 0)} ↑${formatRate(net.up_kbps || 0)}`;
-    document.getElementById("stat-app").textContent = mac.active_app || "--";
+    const activeApp = mac.active_app || "--";
+    document.getElementById("stat-app").textContent = activeApp;
+    const deckAppNow = document.getElementById("deck-app-now");
+    if (deckAppNow) deckAppNow.textContent = `ACTIVE: ${activeApp}`;
+
+    const loadEl = document.getElementById("stat-load");
+    if (loadEl && Array.isArray(mac.load_avg) && mac.load_avg.length === 3) {
+      loadEl.textContent = mac.load_avg.map((v) => Number(v).toFixed(2)).join(" · ");
+    }
 
     const dot = document.getElementById("media-dot");
     const mediaText = document.getElementById("media-text");
@@ -138,48 +156,59 @@
     }
 
     const phoneEl = document.getElementById("phone-status");
+    const focusBatEl = document.getElementById("focus-bat");
     const batDot = document.getElementById("bat-dot");
     if (phone.connected && phone.capacity != null) {
       const curr = phone.current_ma != null ? ` · ${phone.current_ma} mA` : "";
       const temp = phone.temp_c != null ? ` · ${phone.temp_c}°C` : "";
-      phoneEl.textContent = `BAT ${phone.capacity}% ${phone.mode}${curr}${temp}`;
+      const compactFooter = isDeckMode || window.innerWidth <= 780;
+      const summary = compactFooter
+        ? `BAT ${phone.capacity}% ${phone.mode}`
+        : `BAT ${phone.capacity}% ${phone.mode}${curr}${temp}`;
+      phoneEl.textContent = summary;
+      if (focusBatEl) focusBatEl.textContent = `${phone.capacity}% ${phone.mode}${curr}${temp}`;
       const isWarm = phone.temp_c != null && phone.temp_c >= 38.0;
       batDot.classList.toggle("dot-warn", isWarm);
       batDot.classList.toggle("dot-ok", !isWarm);
       phoneEl.classList.toggle("text-warn", isWarm);
     } else {
       phoneEl.textContent = "BAT --%";
+      if (focusBatEl) focusBatEl.textContent = "--";
     }
 
     if (clientTier === "lan" && typeof mac.awake === "boolean") {
-      window.OrbisNative?.setKeepScreenOn?.(mac.awake);
+      if (window.OrbisNative && typeof window.OrbisNative.setKeepScreenOn === "function") {
+        window.OrbisNative.setKeepScreenOn(mac.awake);
+      }
     }
 
+    if (canControlMonitor) {
+      applyMonitorState(data.monitor);
+    }
     if (isDeckMode) {
-      if (canControlMonitor) {
-        applyMonitorState(data.monitor);
-      }
       updateDeckBatteryHint();
     }
   }
 
   function applyMonitorState(mon) {
     const readout = document.getElementById("mon-readout");
-    const deck = document.getElementById("deck-controls");
-    if (!readout || !deck) return;
+    const monControls = document.getElementById("monitor-controls");
+    if (!readout || !monControls) return;
 
     if (!mon || !mon.available) {
       readout.textContent = "NO DDC DISPLAY";
-      deck.querySelectorAll("[data-input]").forEach((b) => b.classList.remove("active"));
+      monControls.querySelectorAll("[data-input]").forEach((b) => b.classList.remove("active"));
       return;
     }
     const parts = [];
     if (mon.input) parts.push(mon.input);
     if (mon.brightness != null) parts.push(`BRT ${mon.brightness}%`);
+    if (mon.contrast != null) parts.push(`CON ${mon.contrast}%`);
     if (mon.volume != null) parts.push(mon.muted ? "MUTED" : `VOL ${mon.volume}`);
+    if (mon.preset) parts.push(mon.preset);
     readout.textContent = parts.join(" · ") || "ONLINE";
 
-    deck.querySelectorAll("[data-input]").forEach((btn) => {
+    monControls.querySelectorAll("[data-input]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.input === mon.input);
     });
   }
@@ -202,36 +231,265 @@
   }
 
   function handleActionAck(ack) {
-    const el = document.getElementById("deck-ack");
-    if (!el || !ack) return;
-    const label = String(ack.action || "").replace(/^monitor_/, "").toUpperCase();
+    if (!ack) return;
+    const action = String(ack.action || "");
+    const label = action.replace(/^monitor_/, "").replace(/^deck:/, "").toUpperCase();
     const detail = ack.detail === "rate_limited" ? "RATE LIMITED" : (ack.detail || label);
-    el.textContent = ack.ok ? `OK · ${detail}` : `ERR · ${detail}`;
+    const msg = ack.ok ? `OK · ${detail}` : `ERR · ${detail}`;
+
+    if (action.startsWith("monitor_")) {
+      const monAck = document.getElementById("mon-ack");
+      if (monAck) monAck.textContent = msg;
+    } else if (action === "sleep_display") {
+      const focusAck = document.getElementById("focus-ack");
+      if (focusAck) focusAck.textContent = msg;
+    } else {
+      const deckAck = document.getElementById("deck-ack");
+      const shortAck = document.getElementById("short-ack");
+      if (deckAck) deckAck.textContent = msg;
+      if (shortAck) shortAck.textContent = msg;
+    }
   }
 
-  function setWsStatus(text, ok) {
-    const el = document.getElementById("ws-status");
-    el.textContent = text;
-    el.className = ok ? "text-ok" : "";
+  function bindActionButton(btn) {
+    if (!btn || btn.dataset.orbisBound === "1") return;
+    btn.dataset.orbisBound = "1";
+    const confirmLabel = btn.dataset.confirm;
+    const baseLabel = btn.textContent.trim();
+    let confirmTimer = null;
+
+    btn.addEventListener("click", () => {
+      scheduleHudReturn();
+      if (confirmLabel && !btn.classList.contains("armed")) {
+        btn.classList.add("armed");
+        btn.textContent = confirmLabel;
+        const ackId = btn.dataset.action === "sleep_display" ? "focus-ack" : "mon-ack";
+        const ackEl = document.getElementById(ackId);
+        if (ackEl) ackEl.textContent = "TAP AGAIN TO CONFIRM";
+        if (confirmTimer) clearTimeout(confirmTimer);
+        confirmTimer = setTimeout(() => {
+          btn.classList.remove("armed");
+          btn.textContent = baseLabel;
+          if (ackEl && ackEl.textContent === "TAP AGAIN TO CONFIRM") {
+            ackEl.textContent = btn.dataset.action === "sleep_display" ? "PASSIVE" : "READY";
+          }
+          confirmTimer = null;
+        }, 3500);
+        return;
+      }
+
+      if (confirmTimer) {
+        clearTimeout(confirmTimer);
+        confirmTimer = null;
+      }
+      if (confirmLabel) {
+        btn.classList.remove("armed");
+        btn.textContent = baseLabel;
+      }
+      btn.classList.add("flash");
+      setTimeout(() => btn.classList.remove("flash"), 180);
+      if (ws && ws.readyState === WebSocket.OPEN && btn.dataset.action) {
+        ws.send(JSON.stringify({ type: "action", action: btn.dataset.action }));
+      }
+    });
+  }
+
+  function applyDeckConfig(deck) {
+    if (!deck || typeof deck !== "object") return;
+    renderDeckButtons("deck-apps-grid", deck.apps || [], 8);
+    renderDeckButtons("deck-urls-grid", deck.urls || [], 4);
+    renderDeckButtons("deck-quick-grid", deck.quick_actions || [], 4);
+  }
+
+  function renderDeckButtons(containerId, items, maxCount) {
+    const grid = document.getElementById(containerId);
+    if (!grid) return;
+    grid.innerHTML = "";
+    items.slice(0, maxCount).forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ctrl-btn";
+      btn.textContent = String(item.label || item.id || "BTN");
+      btn.dataset.action = `deck:${item.id}`;
+      bindActionButton(btn);
+      grid.appendChild(btn);
+    });
+  }
+
+  function getVisiblePages() {
+    return Array.from(document.querySelectorAll("#pager-track .page"))
+      .filter((el) => !el.classList.contains("hidden"))
+      .sort((a, b) => Number(getComputedStyle(a).order || 0) - Number(getComputedStyle(b).order || 0));
+  }
+
+  function rebuildPagerNav() {
+    const nav = document.getElementById("pager-nav");
+    if (!nav) return;
+    nav.innerHTML = "";
+    const pages = getVisiblePages();
+    pages.forEach((page, idx) => {
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "pager-pill" + (idx === currentPageIdx ? " active" : "");
+      const dot = document.createElement("span");
+      dot.className = "pager-dot";
+      const label = document.createElement("span");
+      label.textContent = isDeckMode
+        ? (page.dataset.deckTitle || page.dataset.pageTitle || "")
+        : (page.dataset.pageTitle || "");
+      pill.appendChild(dot);
+      pill.appendChild(label);
+      pill.addEventListener("click", () => goToPage(idx));
+      nav.appendChild(pill);
+    });
+  }
+
+  function updateActiveNavPill(idx) {
+    currentPageIdx = idx;
+    document.querySelectorAll("#pager-nav .pager-pill").forEach((pill, i) => {
+      pill.classList.toggle("active", i === idx);
+    });
+  }
+
+  function goToPage(idx) {
+    const track = document.getElementById("pager-track");
+    const pages = getVisiblePages();
+    if (!track || !pages.length) return;
+    const clamped = Math.max(0, Math.min(pages.length - 1, idx));
+    track.scrollTo({ left: clamped * track.clientWidth, behavior: "smooth" });
+    updateActiveNavPill(clamped);
+    scheduleHudReturn();
+  }
+
+  function scheduleHudReturn() {
+    if (hudReturnTimer) {
+      clearTimeout(hudReturnTimer);
+      hudReturnTimer = null;
+    }
+    if (!isDeckMode && currentPageIdx !== 0) {
+      hudReturnTimer = setTimeout(() => {
+        goToPage(0);
+      }, HUD_IDLE_RETURN_MS);
+    }
+  }
+
+  function initPager() {
+    const track = document.getElementById("pager-track");
+    if (!track) return;
+    let scrollTick = null;
+    track.addEventListener("scroll", () => {
+      if (scrollTick) clearTimeout(scrollTick);
+      scrollTick = setTimeout(() => {
+        const w = track.clientWidth || 1;
+        const idx = Math.round(track.scrollLeft / w);
+        if (idx !== currentPageIdx) {
+          updateActiveNavPill(idx);
+          scheduleHudReturn();
+        }
+      }, 60);
+    }, { passive: true });
+    ["touchstart", "pointerdown"].forEach((ev) => {
+      track.addEventListener(ev, scheduleHudReturn, { passive: true });
+    });
+    window.addEventListener("resize", () => {
+      track.scrollTo({ left: currentPageIdx * (track.clientWidth || 0), behavior: "auto" });
+    });
+  }
+
+  function renderPomodoro() {
+    const mm = pad2(Math.floor(Math.max(0, pomoSecondsLeft) / 60));
+    const ss = pad2(Math.max(0, pomoSecondsLeft) % 60);
+    const timeStr = `${mm}:${ss}`;
+    const stateStr = pomoSecondsLeft === 0
+      ? `${pomoMode} DONE`
+      : (pomoRunning ? `${pomoMode} · LIVE` : `${pomoMode} · READY`);
+
+    ["pomo-hud-time", "pomo-deck-time"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = timeStr;
+    });
+    ["pomo-hud-state", "pomo-deck-state"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = stateStr;
+    });
+    document.querySelectorAll('[data-pomo="toggle"]').forEach((btn) => {
+      btn.textContent = pomoRunning ? "PAUSE" : "START";
+      btn.classList.toggle("active", pomoRunning);
+    });
+  }
+
+  function initPomodoro() {
+    renderPomodoro();
+    document.querySelectorAll("[data-pomo]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cmd = btn.dataset.pomo;
+        if (cmd === "toggle") {
+          if (pomoRunning) {
+            pomoRunning = false;
+            if (pomoInterval) {
+              clearInterval(pomoInterval);
+              pomoInterval = null;
+            }
+          } else {
+            if (pomoSecondsLeft <= 0) {
+              pomoSecondsLeft = (pomoMode === "BREAK" ? 5 : 25) * 60;
+            }
+            pomoRunning = true;
+            pomoInterval = setInterval(() => {
+              if (pomoSecondsLeft > 0) {
+                pomoSecondsLeft -= 1;
+              } else {
+                pomoRunning = false;
+                clearInterval(pomoInterval);
+                pomoInterval = null;
+              }
+              renderPomodoro();
+            }, 1000);
+          }
+        } else if (cmd === "work" || cmd === "reset") {
+          pomoRunning = false;
+          if (pomoInterval) {
+            clearInterval(pomoInterval);
+            pomoInterval = null;
+          }
+          pomoMode = "WORK";
+          pomoSecondsLeft = 25 * 60;
+        } else if (cmd === "break") {
+          pomoRunning = false;
+          if (pomoInterval) {
+            clearInterval(pomoInterval);
+            pomoInterval = null;
+          }
+          pomoMode = "BREAK";
+          pomoSecondsLeft = 5 * 60;
+        }
+        renderPomodoro();
+      });
+    });
   }
 
   function applyCapabilities(msg) {
     clientTier = msg.tier || "wired";
-    canControlMonitor = Boolean(msg.capabilities?.monitor_ddc);
+    canControlMonitor = Boolean(msg.capabilities && msg.capabilities.monitor_ddc);
     setWsStatus(clientTier === "lan" ? "WIFI LIVE" : "USB LIVE", true);
 
-    const deck = document.getElementById("deck-controls");
-    if (!deck) return;
+    const monPage = document.querySelector(".page-monitor");
+    if (monPage) {
+      monPage.classList.toggle("hidden", isDeckMode || !canControlMonitor);
+    }
     if (!canControlMonitor) {
-      deck.querySelectorAll(".deck-section").forEach((sec) => {
-        if (sec.querySelector('[data-action^="monitor_"]') && !sec.querySelector('[data-action^="media_"]')) {
-          sec.classList.add("hidden");
-        }
-      });
-      deck.querySelectorAll('[data-action^="monitor_"], [data-action="sleep_display"]').forEach((btn) => {
+      document.querySelectorAll('[data-action^="monitor_"], [data-action="sleep_display"]').forEach((btn) => {
         btn.classList.add("hidden");
       });
     }
+    rebuildPagerNav();
+  }
+
+  function setWsStatus(text, ok) {
+    const el = document.getElementById("ws-status");
+    if (!el) return;
+    el.textContent = text;
+    el.className = ok ? "text-ok" : "";
   }
 
   function onConnected() {
@@ -239,16 +497,19 @@
       clearTimeout(offlineSleepTimer);
       offlineSleepTimer = null;
     }
-    window.OrbisNative?.setKeepScreenOn?.(true);
+    if (window.OrbisNative && typeof window.OrbisNative.setKeepScreenOn === "function") {
+      window.OrbisNative.setKeepScreenOn(true);
+    }
     setWsStatus(clientTier === "lan" ? "WIFI LIVE" : "USB LIVE", true);
   }
 
   function onDisconnected() {
     setWsStatus("MAC OFFLINE", false);
     if (!offlineSleepTimer) {
-      // If Mac shuts down or cable unplugs for >20s, let the AMOLED screen sleep naturally
       offlineSleepTimer = setTimeout(() => {
-        window.OrbisNative?.setKeepScreenOn?.(false);
+        if (window.OrbisNative && typeof window.OrbisNative.setKeepScreenOn === "function") {
+          window.OrbisNative.setKeepScreenOn(false);
+        }
       }, OFFLINE_SLEEP_MS);
     }
   }
@@ -277,6 +538,7 @@
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type === "hello") applyCapabilities(msg);
+        else if (msg.type === "deck_update") applyDeckConfig(msg.deck);
         else if (msg.type === "telemetry") applyTelemetry(msg);
         else if (msg.type === "ack") handleActionAck(msg);
       } catch (_) {}
@@ -296,59 +558,47 @@
     }
   }
 
-  function initOptionalDeckMode() {
+  function initModeAndButtons() {
     const params = new URLSearchParams(location.search);
-    if (params.get("mode") !== "deck") return;
-    isDeckMode = true;
-    const cal = document.getElementById("hud-calendar");
-    const deck = document.getElementById("deck-controls");
-    if (cal) cal.classList.add("hidden");
-    if (!deck) return;
-    deck.classList.remove("hidden");
-    deck.querySelectorAll(".ctrl-btn[data-action]").forEach((btn) => {
-      const confirmLabel = btn.dataset.confirm;
-      const baseLabel = btn.textContent.trim();
-      let confirmTimer = null;
+    isDeckMode = params.get("mode") === "deck";
+    document.body.classList.toggle("mode-deck", isDeckMode);
 
-      btn.addEventListener("click", () => {
-        if (confirmLabel && !btn.classList.contains("armed")) {
-          btn.classList.add("armed");
-          btn.textContent = confirmLabel;
-          const ackEl = document.getElementById("deck-ack");
-          if (ackEl) ackEl.textContent = "TAP AGAIN TO CONFIRM (3S)";
-          if (confirmTimer) clearTimeout(confirmTimer);
-          confirmTimer = setTimeout(() => {
-            btn.classList.remove("armed");
-            btn.textContent = baseLabel;
-            if (ackEl && ackEl.textContent === "TAP AGAIN TO CONFIRM (3S)") {
-              ackEl.textContent = "READY";
-            }
-            confirmTimer = null;
-          }, 3500);
-          return;
-        }
+    const track = document.getElementById("pager-track");
+    const hudPage = document.querySelector(".page-hud");
+    if (track && hudPage) {
+      if (isDeckMode) {
+        track.appendChild(hudPage);
+      } else if (track.firstElementChild !== hudPage) {
+        track.insertBefore(hudPage, track.firstElementChild);
+      }
+    }
 
-        if (confirmTimer) {
-          clearTimeout(confirmTimer);
-          confirmTimer = null;
-        }
-        if (confirmLabel) {
-          btn.classList.remove("armed");
-          btn.textContent = baseLabel;
-        }
-        btn.classList.add("flash");
-        setTimeout(() => btn.classList.remove("flash"), 180);
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "action", action: btn.dataset.action }));
-        }
-      });
+    document.querySelectorAll(".page-deck, .page-shortcuts").forEach((el) => {
+      el.classList.toggle("hidden", !isDeckMode);
     });
-    updateDeckBatteryHint();
+    document.querySelectorAll(".page-monitor, .page-focus").forEach((el) => {
+      el.classList.toggle("hidden", isDeckMode);
+    });
+
+    if (track) {
+      track.scrollLeft = 0;
+    }
+    currentPageIdx = 0;
+
+    document.querySelectorAll(".ctrl-btn[data-action]").forEach(bindActionButton);
+    rebuildPagerNav();
+    if (isDeckMode) {
+      updateDeckBatteryHint();
+    }
   }
 
   document.addEventListener("DOMContentLoaded", () => {
-    window.OrbisBurnIn?.init();
-    initOptionalDeckMode();
+    if (window.OrbisBurnIn && typeof window.OrbisBurnIn.init === "function") {
+      window.OrbisBurnIn.init();
+    }
+    initModeAndButtons();
+    initPager();
+    initPomodoro();
     updateClock();
     updateNativeSensorStatus();
     setInterval(updateClock, 1000);

@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-    </domain-config>
+    <!-- Cleartext HTTP permitted here; MainActivity strictly restricts navigation to
+         loopback (127.0.0.1/localhost) and RFC1918 private LAN hosts only. -->
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

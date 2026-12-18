@@ -12,7 +12,10 @@
     "media_prev",
     "volume_up",
     "volume_down",
-    "volume_mute"
+    "volume_mute",
+    "mac_screenshot",
+    "mac_mission_control",
+    "mac_sound_prefs"
   ],
   "poll_interval_sec": 2.0,
   "phone_poll_interval_sec": 15.0,
@@ -41,6 +44,9 @@
     "volume_up",
     "volume_down",
     "volume_mute",
+    "mac_screenshot",
+    "mac_mission_control",
+    "mac_sound_prefs",
     "sleep_display",
     "monitor_input_usbc",
     "monitor_input_hdmi1",

@@ -40,22 +40,52 @@ html, body {
   width: 100%;
   height: 100%;
   /* Symmetric 54px horizontal clearance avoids punch-hole in both landscape rotations + mirror */
-  padding-top: max(18px, env(safe-area-inset-top));
-  padding-bottom: max(14px, env(safe-area-inset-bottom));
+  padding-top: max(14px, env(safe-area-inset-top));
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
   padding-left: max(54px, env(safe-area-inset-left));
   padding-right: max(54px, env(safe-area-inset-right));
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   transition: transform 2.5s ease;
 }
 
-.grid {
+/* Horizontal Swipe Pager */
+.pager-track {
   flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x mandatory;
+  scroll-behavior: smooth;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.pager-track::-webkit-scrollbar {
+  display: none;
+}
+
+.page {
+  flex: 0 0 100%;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+  display: flex;
+  align-items: center;
+}
+
+.grid {
+  width: 100%;
+  height: 100%;
   display: grid;
   grid-template-columns: 1.18fr 1fr;
-  gap: 34px;
+  gap: 32px;
   align-items: center;
   min-height: 0;
 }
@@ -290,15 +320,17 @@ html, body {
 }
 
 .deck-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 14px;
+  align-content: center;
 }
 
 .deck-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 8px;
 }
 
 .deck-head {
@@ -334,6 +366,131 @@ html, body {
   gap: 8px;
 }
 
+.deck-grid-6 {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 7px;
+}
+
+.deck-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 7px;
+}
+
+.deck-two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  min-height: 0;
+}
+
+.panel-col {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  row-gap: 10px;
+}
+
+.split-ack-row {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.ack-pill {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.focus-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+  align-items: stretch;
+}
+
+.focus-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: #040404;
+}
+
+.pomo-clock {
+  font-family: var(--mono);
+  font-size: clamp(2.8rem, 7vw, 4.2rem);
+  font-weight: 300;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  padding: 6px 0;
+}
+
+.focus-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.focus-stat-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.focus-stat-row .metric-label {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pomo-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: #050505;
+}
+
+.pomo-strip-time {
+  font-family: var(--mono);
+  font-size: 1.25rem;
+  font-weight: 500;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.pomo-strip-btns {
+  display: flex;
+}
+
+.pomo-strip-btns > button + button {
+  margin-left: 6px;
+}
+
 .ctrl-btn {
   background: #080808;
   border: 1px solid #2b2823;
@@ -342,10 +499,18 @@ html, body {
   font-size: 0.84rem;
   font-weight: 500;
   letter-spacing: 0.04em;
-  padding: 13px 6px;
+  padding: 12px 6px;
   border-radius: 8px;
   cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: border-color 0.15s, color 0.15s, background-color 0.15s;
+}
+
+.ctrl-btn.ctrl-sm {
+  padding: 7px 11px;
+  font-size: 0.76rem;
 }
 
 .ctrl-btn.active {
@@ -392,21 +557,27 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--hairline);
   font-family: var(--mono);
   font-size: 0.8rem;
   letter-spacing: 0.08em;
   color: var(--fg-mid);
+  min-width: 0;
 }
 
 .status-left,
 .status-right {
   display: flex;
   align-items: center;
-  gap: 8px;
   white-space: nowrap;
+  min-width: 0;
+}
+
+.status-left > * + *,
+.status-right > * + * {
+  margin-left: 6px;
 }
 
 .sep {
@@ -436,4 +607,92 @@ html, body {
 
 .text-warn {
   color: var(--warn);
+}
+
+/* Page Dot Switcher */
+.pager-nav {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.pager-pill + .pager-pill {
+  margin-left: 4px;
+}
+
+.pager-pill {
+  display: inline-flex;
+  align-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 3px 7px;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.08em;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+
+.pager-pill .pager-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-dim);
+  margin-right: 5px;
+}
+
+.pager-pill.active {
+  border-color: #2f2a22;
+  color: var(--accent);
+}
+
+.pager-pill.active .pager-dot {
+  background: var(--accent);
+}
+
+@media (max-height: 380px) {
+  .stage {
+    padding-top: 10px;
+    padding-bottom: 8px;
+    padding-left: max(36px, env(safe-area-inset-left));
+    padding-right: max(36px, env(safe-area-inset-right));
+    gap: 6px;
+  }
+  .clock-hm {
+    font-size: clamp(3rem, 8.5vw, 4.4rem);
+  }
+  .col-primary {
+    gap: 10px;
+  }
+  .telemetry-panel {
+    gap: 7px;
+    padding-top: 8px;
+  }
+  .cal-day {
+    width: 28px;
+    height: 28px;
+    font-size: 0.9rem;
+  }
+  .panel-col {
+    row-gap: 7px;
+  }
+  .deck-panel {
+    row-gap: 9px;
+  }
+  .ctrl-btn {
+    padding: 10px 5px;
+    font-size: 0.78rem;
+  }
+  .status-bar {
+    font-size: 0.65rem;
+    letter-spacing: 0.04em;
+    padding-top: 5px;
+    gap: 6px;
+  }
+  .pager-pill {
+    padding: 2px 5px;
+    font-size: 0.64rem;
+    letter-spacing: 0.05em;
+  }
 }

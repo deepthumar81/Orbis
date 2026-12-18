@@ -3,6 +3,7 @@
 *.log
 .env
 config.local.json
+deck.local.json
 
 # Python
 __pycache__/

@@ -1,0 +1,24 @@
+{
+  "apps": [
+    { "id": "app_finder", "label": "FINDER", "app": "Finder" },
+    { "id": "app_terminal", "label": "TERMINAL", "app": "Terminal" },
+    { "id": "app_safari", "label": "SAFARI", "app": "Safari" },
+    { "id": "app_chrome", "label": "CHROME", "app": "Google Chrome" },
+    { "id": "app_vscode", "label": "VS CODE", "app": "Visual Studio Code" },
+    { "id": "app_notes", "label": "NOTES", "app": "Notes" },
+    { "id": "app_calc", "label": "CALC", "app": "Calculator" },
+    { "id": "app_activity", "label": "ACTIVITY", "app": "Activity Monitor" }
+  ],
+  "urls": [
+    { "id": "url_github", "label": "GITHUB", "url": "https://github.com" },
+    { "id": "url_calendar", "label": "CALENDAR", "url": "https://calendar.google.com" },
+    { "id": "url_mail", "label": "MAIL", "url": "https://mail.google.com" },
+    { "id": "url_youtube", "label": "YOUTUBE", "url": "https://youtube.com" }
+  ],
+  "quick_actions": [
+    { "id": "qa_capture", "label": "CAPTURE", "action": "mac_screenshot" },
+    { "id": "qa_windows", "label": "WINDOWS", "action": "mac_mission_control" },
+    { "id": "qa_audio", "label": "AUDIO OUT", "action": "mac_sound_prefs" },
+    { "id": "qa_settings", "label": "SETTINGS", "app": "System Settings" }
+  ]
+}
