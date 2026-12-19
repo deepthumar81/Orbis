@@ -86,14 +86,16 @@ DEFAULT_THEME_CONFIG: Dict[str, Any] = {
     "palette": "amber",
     "night_mode": "auto",
     "deck_night_mode": "off",
-    "night_lux_threshold": 3.5,
+    "night_lux_threshold": 2.0,
+    "night_start": "20:00",
+    "night_end": "07:00",
     "burnin_mesh": "chessboard",
     "auto_hide_controls": True,
     "standalone_mode": True,
     "active_start": "08:00",
     "active_end": "24:00",
     "power_guard_pct": 35,
-    "dark_sleep_lux": 2.0,
+    "dark_sleep_lux": 0.5,
     "dark_sleep_min": 10,
     "proximity_wake": True,
 }
@@ -236,7 +238,7 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
     if burnin_mesh not in VALID_BURNIN_MESH:
         return False, f"invalid_burnin_mesh:{burnin_mesh}"
 
-    raw_thresh = merged.get("night_lux_threshold", 3.5)
+    raw_thresh = merged.get("night_lux_threshold", 2.0)
     if isinstance(raw_thresh, bool):
         return False, "invalid_night_lux_threshold"
     try:
@@ -246,6 +248,14 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
     if not math.isfinite(thresh):
         return False, "invalid_night_lux_threshold"
     thresh = round(max(0.5, min(50.0, thresh)), 2)
+
+    night_start = str(merged.get("night_start", "20:00")).strip()
+    if not TIME_START_RE.match(night_start):
+        return False, f"invalid_night_start:{night_start}"
+
+    night_end = str(merged.get("night_end", "07:00")).strip()
+    if not TIME_START_RE.match(night_end):
+        return False, f"invalid_night_end:{night_end}"
 
     raw_auto_hide = merged.get("auto_hide_controls", True)
     if not isinstance(raw_auto_hide, bool):
@@ -272,7 +282,7 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
         return False, "invalid_power_guard_pct"
     power_guard_pct = max(15, min(80, power_guard_pct))
 
-    raw_dark_lux = merged.get("dark_sleep_lux", 2.0)
+    raw_dark_lux = merged.get("dark_sleep_lux", 0.5)
     if isinstance(raw_dark_lux, bool):
         return False, "invalid_dark_sleep_lux"
     try:
@@ -303,6 +313,8 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
         "night_mode": night_mode,
         "deck_night_mode": deck_night_mode,
         "night_lux_threshold": thresh,
+        "night_start": night_start,
+        "night_end": night_end,
         "burnin_mesh": burnin_mesh,
         "auto_hide_controls": raw_auto_hide,
         "standalone_mode": raw_standalone,

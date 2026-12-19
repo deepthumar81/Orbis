@@ -94,7 +94,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     private String policyActiveStart = "08:00";
     private String policyActiveEnd = "24:00";
     private int policyPowerGuardPct = 35;
-    private float policyDarkSleepLux = 2.0f;
+    private float policyDarkSleepLux = 0.5f;
     private int policyDarkSleepMin = 10;
     private boolean policyProximityWake = true;
 
@@ -235,7 +235,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         policyActiveStart = prefs.getString("policy_active_start", "08:00");
         policyActiveEnd = prefs.getString("policy_active_end", "24:00");
         policyPowerGuardPct = prefs.getInt("policy_power_guard_pct", 35);
-        policyDarkSleepLux = prefs.getFloat("policy_dark_sleep_lux", 2.0f);
+        policyDarkSleepLux = prefs.getFloat("policy_dark_sleep_lux", 0.5f);
         policyDarkSleepMin = prefs.getInt("policy_dark_sleep_min", 10);
         policyProximityWake = prefs.getBoolean("policy_proximity_wake", true);
     }
@@ -265,7 +265,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 policyPowerGuardPct = Math.max(15, Math.min(80, obj.optInt("power_guard_pct", 35)));
             }
             if (obj.has("dark_sleep_lux")) {
-                policyDarkSleepLux = (float) Math.max(0.5, Math.min(20.0, obj.optDouble("dark_sleep_lux", 2.0)));
+                policyDarkSleepLux = (float) Math.max(0.5, Math.min(20.0, obj.optDouble("dark_sleep_lux", 0.5)));
             }
             if (obj.has("dark_sleep_min")) {
                 policyDarkSleepMin = Math.max(1, Math.min(120, obj.optInt("dark_sleep_min", 10)));

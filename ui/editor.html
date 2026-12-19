@@ -235,7 +235,13 @@
       <div class="thresh-row">
         <div id="theme-night" class="pill-row"></div>
         <label class="theme-label" style="margin: 0;">AUTO LUX THRESHOLD:
-          <input id="night-thresh" type="number" min="0.5" max="50" step="0.5" value="3.5" />
+          <input id="night-thresh" type="number" min="0.5" max="50" step="0.5" value="2.0" />
+        </label>
+        <label class="theme-label" style="margin: 0;">NIGHT START:
+          <input id="night-start" type="text" maxlength="5" value="20:00" style="width: 80px;" />
+        </label>
+        <label class="theme-label" style="margin: 0;">NIGHT END:
+          <input id="night-end" type="text" maxlength="5" value="07:00" style="width: 80px;" />
         </label>
         <button id="btn-autohide" class="btn" type="button">AUTO-HIDE CHROME: ON</button>
       </div>
@@ -331,14 +337,16 @@
         palette: "amber",
         night_mode: "auto",
         deck_night_mode: "off",
-        night_lux_threshold: 3.5,
+        night_lux_threshold: 2.0,
+        night_start: "20:00",
+        night_end: "07:00",
         burnin_mesh: "chessboard",
         auto_hide_controls: true,
         standalone_mode: true,
         active_start: "08:00",
         active_end: "24:00",
         power_guard_pct: 35,
-        dark_sleep_lux: 2.0,
+        dark_sleep_lux: 0.5,
         dark_sleep_min: 10,
         proximity_wake: true
       };
@@ -382,7 +390,11 @@
         renderThemePills("theme-deck-night", NIGHT_MODES, theme.deck_night_mode || "off", (v) => updateTheme({ deck_night_mode: v }), false);
 
         const threshInput = document.getElementById("night-thresh");
-        if (threshInput) threshInput.value = String(theme.night_lux_threshold || 3.5);
+        if (threshInput) threshInput.value = String(theme.night_lux_threshold != null ? theme.night_lux_threshold : 2.0);
+        const nsInput = document.getElementById("night-start");
+        if (nsInput) nsInput.value = String(theme.night_start || "20:00");
+        const neInput = document.getElementById("night-end");
+        if (neInput) neInput.value = String(theme.night_end || "07:00");
         const autoBtn = document.getElementById("btn-autohide");
         if (autoBtn) {
           const on = theme.auto_hide_controls !== false;
@@ -404,7 +416,7 @@
         document.getElementById("active-start").value = String(theme.active_start || "08:00");
         document.getElementById("active-end").value = String(theme.active_end || "24:00");
         document.getElementById("power-guard-pct").value = String(theme.power_guard_pct != null ? theme.power_guard_pct : 35);
-        document.getElementById("dark-sleep-lux").value = String(theme.dark_sleep_lux != null ? theme.dark_sleep_lux : 2.0);
+        document.getElementById("dark-sleep-lux").value = String(theme.dark_sleep_lux != null ? theme.dark_sleep_lux : 0.5);
         document.getElementById("dark-sleep-min").value = String(theme.dark_sleep_min != null ? theme.dark_sleep_min : 10);
       }
 
@@ -582,6 +594,12 @@
       document.getElementById("night-thresh").addEventListener("change", (e) => {
         const val = parseFloat(e.target.value);
         if (isFinite(val)) updateTheme({ night_lux_threshold: val });
+      });
+      document.getElementById("night-start").addEventListener("change", (e) => {
+        updateTheme({ night_start: e.target.value.trim() });
+      });
+      document.getElementById("night-end").addEventListener("change", (e) => {
+        updateTheme({ night_end: e.target.value.trim() });
       });
       document.getElementById("btn-autohide").addEventListener("click", () => {
         updateTheme({ auto_hide_controls: theme.auto_hide_controls === false });

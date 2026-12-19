@@ -517,11 +517,13 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                             "palette": "lavender",
                             "night_mode": "auto",
                             "deck_night_mode": "off",
+                            "night_start": "20:00",
+                            "night_end": "07:00",
                             "burnin_mesh": "chessboard",
                             "active_start": "08:00",
                             "active_end": "24:00",
                             "power_guard_pct": 35,
-                            "dark_sleep_lux": 2.0,
+                            "dark_sleep_lux": 0.5,
                             "dark_sleep_min": 10,
                             "proximity_wake": True,
                         }
@@ -531,10 +533,12 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                 t_resp = json.loads(body_t_ok)["theme"]
                 self.assertEqual(t_resp["clock_face"], "split_blocks")
                 self.assertEqual(t_resp["active_end"], "24:00")
+                self.assertEqual(t_resp["night_start"], "20:00")
+                self.assertEqual(t_resp["night_end"], "07:00")
                 self.assertEqual(t_resp["power_guard_pct"], 35)
                 self.assertTrue(local_theme.is_file())
 
-                # Invalid active_end rejected
+                # Invalid active_end and night_start rejected
                 st_t_time_bad, _, _ = await _http_raw(
                     p_wired,
                     "/api/theme",
@@ -543,6 +547,14 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                     body=json.dumps({"active_end": "25:99"}).encode("utf-8"),
                 )
                 self.assertEqual(st_t_time_bad, 400)
+                st_t_ns_bad, _, _ = await _http_raw(
+                    p_wired,
+                    "/api/theme",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=json.dumps({"night_start": "24:00"}).encode("utf-8"),
+                )
+                self.assertEqual(st_t_ns_bad, 400)
 
                 # Plugin event bus POST /api/event (Tier-1 wired only)
                 st_ev_lan, _, _ = await _http_raw(

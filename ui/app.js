@@ -55,14 +55,16 @@
     palette: "amber",
     night_mode: "auto",
     deck_night_mode: "off",
-    night_lux_threshold: 3.5,
+    night_lux_threshold: 2.0,
+    night_start: "20:00",
+    night_end: "07:00",
     burnin_mesh: "chessboard",
     auto_hide_controls: true,
     standalone_mode: true,
     active_start: "08:00",
     active_end: "24:00",
     power_guard_pct: 35,
-    dark_sleep_lux: 2.0,
+    dark_sleep_lux: 0.5,
     dark_sleep_min: 10,
     proximity_wake: true
   };
@@ -77,8 +79,8 @@
 
   const PALETTE_ORDER = ["amber", "lavender", "emerald", "cyan", "coral", "mono"];
   const NIGHT_ORDER = ["auto", "on", "off"];
-  const NIGHT_ENTER_MS = 6000;
-  const NIGHT_EXIT_MS = 3000;
+  const NIGHT_ENTER_MS = 4000;
+  const NIGHT_EXIT_MS = 1000;
   const OFFLINE_FALLBACK_MS = 10000;
   const PREFS_STORAGE_KEY = "orbis_theme_prefs_v1";
 
@@ -367,11 +369,33 @@
     }
   }
 
+  function parseMinutesHhMm(str, fallback) {
+    if (!str) return fallback;
+    const parts = String(str).trim().split(":");
+    if (parts.length !== 2) return fallback;
+    const h = parseInt(parts[0], 10);
+    const m = parseInt(parts[1], 10);
+    if (!isFinite(h) || !isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) return fallback;
+    return h * 60 + m;
+  }
+
+  function isWithinNightWindow() {
+    const startMin = parseMinutesHhMm(currentTheme.night_start || "20:00", 20 * 60);
+    const endMin = parseMinutesHhMm(currentTheme.night_end || "07:00", 7 * 60);
+    if (startMin === endMin) return true;
+    const now = new Date();
+    const curMin = now.getHours() * 60 + now.getMinutes();
+    if (startMin < endMin) {
+      return curMin >= startMin && curMin < endMin;
+    }
+    return curMin >= startMin || curMin < endMin;
+  }
+
   function evaluateNightMode(rawLux) {
     const mode = isDeckMode
       ? (currentTheme.deck_night_mode || "off")
       : (currentTheme.night_mode || "auto");
-    const thresh = Number(currentTheme.night_lux_threshold || 3.5);
+    const thresh = Number(currentTheme.night_lux_threshold != null ? currentTheme.night_lux_threshold : 2.0);
     const now = Date.now();
     let nextNight = nightActive;
 
@@ -383,8 +407,12 @@
       nextNight = false;
       darkSinceMs = 0;
       brightSinceMs = 0;
+    } else if (!isWithinNightWindow()) {
+      // Prevent shaded daytime indoor readings (~1 lux) from turning HUD red
+      nextNight = false;
+      darkSinceMs = 0;
+      brightSinceMs = 0;
     } else if (rawLux != null && rawLux >= 0) {
-      // Use raw ON_CHANGE lux + time debounce so steady lit rooms never freeze EMA in Night Red
       if (!nightActive) {
         brightSinceMs = 0;
         if (rawLux <= thresh) {
@@ -398,7 +426,10 @@
         }
       } else {
         darkSinceMs = 0;
-        if (rawLux >= thresh + 1.5) {
+        if (rawLux >= 15) {
+          nextNight = false;
+          brightSinceMs = 0;
+        } else if (rawLux >= thresh + 1.5) {
           if (!brightSinceMs) brightSinceMs = now;
           if (now - brightSinceMs >= NIGHT_EXIT_MS) {
             nextNight = false;
