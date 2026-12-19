@@ -54,13 +54,33 @@
     duo_right: "calendar",
     palette: "amber",
     night_mode: "auto",
+    deck_night_mode: "off",
     night_lux_threshold: 3.5,
     burnin_mesh: "chessboard",
-    auto_hide_controls: true
+    auto_hide_controls: true,
+    standalone_mode: true,
+    active_start: "08:00",
+    active_end: "24:00",
+    power_guard_pct: 35,
+    dark_sleep_lux: 2.0,
+    dark_sleep_min: 10,
+    proximity_wake: true
   };
   let nightActive = false;
+  let darkSinceMs = 0;
+  let brightSinceMs = 0;
+  let wsDisconnectedAt = Date.now();
+  let offlineFallbackActive = false;
+  let macAwakeFlag = true;
   let lastHudFault = "";
   let latestHudPhone = null;
+
+  const PALETTE_ORDER = ["amber", "lavender", "emerald", "cyan", "coral", "mono"];
+  const NIGHT_ORDER = ["auto", "on", "off"];
+  const NIGHT_ENTER_MS = 6000;
+  const NIGHT_EXIT_MS = 3000;
+  const OFFLINE_FALLBACK_MS = 10000;
+  const PREFS_STORAGE_KEY = "orbis_theme_prefs_v1";
 
   let perimeterTicksBuilt = false;
   let perimeterTicks = [];
@@ -281,38 +301,150 @@
     }
   }
 
-  function evaluateNightMode(lux) {
-    const mode = currentTheme.night_mode || "auto";
+  function loadSavedPrefs() {
+    let raw = "";
+    if (window.OrbisNative && typeof window.OrbisNative.loadLocalPrefs === "function") {
+      try {
+        raw = String(window.OrbisNative.loadLocalPrefs() || "");
+      } catch (_) {}
+    }
+    if (!raw && window.localStorage) {
+      try {
+        raw = String(window.localStorage.getItem(PREFS_STORAGE_KEY) || "");
+      } catch (_) {}
+    }
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function persistPrefsLocal(themeObj) {
+    let raw = "";
+    try {
+      raw = JSON.stringify(themeObj);
+    } catch (_) {
+      return;
+    }
+    if (window.localStorage) {
+      try {
+        window.localStorage.setItem(PREFS_STORAGE_KEY, raw);
+      } catch (_) {}
+    }
+    if (window.OrbisNative && typeof window.OrbisNative.saveLocalPrefs === "function") {
+      try {
+        window.OrbisNative.saveLocalPrefs(raw);
+      } catch (_) {}
+    }
+  }
+
+  function syncPowerPolicyToNative() {
+    if (isDeckMode) return;
+    if (window.OrbisNative && typeof window.OrbisNative.setPowerPolicy === "function") {
+      try {
+        window.OrbisNative.setPowerPolicy(JSON.stringify({
+          standalone_mode: currentTheme.standalone_mode !== false,
+          active_start: currentTheme.active_start || "08:00",
+          active_end: currentTheme.active_end || "24:00",
+          power_guard_pct: currentTheme.power_guard_pct != null ? Number(currentTheme.power_guard_pct) : 35,
+          dark_sleep_lux: currentTheme.dark_sleep_lux != null ? Number(currentTheme.dark_sleep_lux) : 2.0,
+          dark_sleep_min: currentTheme.dark_sleep_min != null ? Number(currentTheme.dark_sleep_min) : 10,
+          proximity_wake: currentTheme.proximity_wake !== false
+        }));
+      } catch (_) {}
+    }
+  }
+
+  function notifyNativeHostOnline() {
+    if (isDeckMode) return;
+    if (window.OrbisNative && typeof window.OrbisNative.setHostOnline === "function") {
+      try {
+        window.OrbisNative.setHostOnline(Boolean(wsConnected && macAwakeFlag));
+      } catch (_) {}
+    }
+  }
+
+  function evaluateNightMode(rawLux) {
+    const mode = isDeckMode
+      ? (currentTheme.deck_night_mode || "off")
+      : (currentTheme.night_mode || "auto");
     const thresh = Number(currentTheme.night_lux_threshold || 3.5);
+    const now = Date.now();
     let nextNight = nightActive;
+
     if (mode === "on") {
       nextNight = true;
+      darkSinceMs = 0;
+      brightSinceMs = 0;
     } else if (mode === "off") {
       nextNight = false;
-    } else if (lux != null && lux >= 0) {
-      if (!nightActive && lux <= thresh) {
-        nextNight = true;
-      } else if (nightActive && lux >= thresh + 2.5) {
-        nextNight = false;
+      darkSinceMs = 0;
+      brightSinceMs = 0;
+    } else if (rawLux != null && rawLux >= 0) {
+      // Use raw ON_CHANGE lux + time debounce so steady lit rooms never freeze EMA in Night Red
+      if (!nightActive) {
+        brightSinceMs = 0;
+        if (rawLux <= thresh) {
+          if (!darkSinceMs) darkSinceMs = now;
+          if (now - darkSinceMs >= NIGHT_ENTER_MS) {
+            nextNight = true;
+            darkSinceMs = 0;
+          }
+        } else {
+          darkSinceMs = 0;
+        }
+      } else {
+        darkSinceMs = 0;
+        if (rawLux >= thresh + 1.5) {
+          if (!brightSinceMs) brightSinceMs = now;
+          if (now - brightSinceMs >= NIGHT_EXIT_MS) {
+            nextNight = false;
+            brightSinceMs = 0;
+          }
+        } else {
+          brightSinceMs = 0;
+        }
       }
     }
+
     if (nextNight !== nightActive) {
       nightActive = nextNight;
       document.body.classList.toggle("night-mode", nightActive);
     }
   }
 
+  function checkOfflineTelemetryFallback() {
+    if (isDeckMode) return;
+    const tag = document.getElementById("hud-standalone-tag");
+    const wantFallback = !wsConnected && (Date.now() - wsDisconnectedAt >= OFFLINE_FALLBACK_MS);
+    if (tag) {
+      tag.classList.toggle("hidden", wsConnected);
+    }
+    if (wantFallback !== offlineFallbackActive) {
+      offlineFallbackActive = wantFallback;
+      applyThemeVisuals();
+    }
+  }
+
   function updateNativeSensorStatus() {
     const luxEl = document.getElementById("lux-status");
-    let lux = null;
+    let rawLux = null;
     let brt = null;
     if (window.OrbisNative) {
       try {
-        lux = typeof window.OrbisNative.getAmbientLux === "function" ? window.OrbisNative.getAmbientLux() : null;
+        if (typeof window.OrbisNative.getRawAmbientLux === "function") {
+          rawLux = window.OrbisNative.getRawAmbientLux();
+        } else if (typeof window.OrbisNative.getAmbientLux === "function") {
+          rawLux = window.OrbisNative.getAmbientLux();
+        }
         brt = typeof window.OrbisNative.getBrightness === "function" ? window.OrbisNative.getBrightness() : null;
       } catch (_) {}
     }
-    evaluateNightMode(lux);
+    evaluateNightMode(rawLux);
+    checkOfflineTelemetryFallback();
     if (isDeckMode && luxEl) {
       const brtPct = brt != null ? Math.round(brt * 100) : "--";
       luxEl.textContent = `BRT ${brtPct}%`;
@@ -324,7 +456,8 @@
     const pill = document.getElementById("hud-alert-pill");
     if (!pill) return;
     let msg = "";
-    if (!wsConnected) {
+    const standaloneOn = currentTheme.standalone_mode !== false;
+    if (!wsConnected && !standaloneOn) {
       msg = "MAC OFFLINE";
     } else if (latestHudPhone && latestHudPhone.connected && latestHudPhone.capacity != null) {
       const cap = Number(latestHudPhone.capacity);
@@ -387,13 +520,20 @@
     });
   }
 
-  function applyTheme(theme) {
-    if (!theme || typeof theme !== "object") return;
-    currentTheme = Object.assign({}, currentTheme, theme);
-
+  function applyThemeVisuals() {
     const palette = currentTheme.palette || "amber";
-    const face = FACE_ORDER.indexOf(currentTheme.clock_face) >= 0 ? currentTheme.clock_face : "duo_perimeter";
-    const duoRight = currentTheme.duo_right || "calendar";
+    let face = FACE_ORDER.indexOf(currentTheme.clock_face) >= 0 ? currentTheme.clock_face : "duo_perimeter";
+    let duoRight = currentTheme.duo_right || "calendar";
+
+    // When Mac is offline in standalone mode, swap empty telemetry panels to clean Calendar
+    if (!isDeckMode && offlineFallbackActive) {
+      if (face === "duo_telemetry") {
+        face = "duo_perimeter";
+      }
+      if (duoRight === "telemetry" || duoRight === "media") {
+        duoRight = "calendar";
+      }
+    }
 
     document.body.setAttribute("data-palette", palette);
     document.body.setAttribute("data-clock-face", face);
@@ -418,6 +558,17 @@
     renderFaceRail();
     if (!isDeckMode && currentTheme.auto_hide_controls === false) {
       showHudChrome();
+    }
+  }
+
+  function applyTheme(theme, skipSave) {
+    if (!theme || typeof theme !== "object") return;
+    currentTheme = Object.assign({}, currentTheme, theme);
+    applyThemeVisuals();
+    syncPowerPolicyToNative();
+    refreshHudFaultAlert();
+    if (!skipSave) {
+      persistPrefsLocal(currentTheme);
     }
   }
 
@@ -468,6 +619,10 @@
 
     if (!isDeckMode) {
       latestHudPhone = data.hud_device || data.phone || null;
+      if (typeof mac.awake === "boolean") {
+        macAwakeFlag = mac.awake;
+        notifyNativeHostOnline();
+      }
       refreshHudFaultAlert();
     }
 
@@ -661,15 +816,61 @@
 
   function rebuildPagerNav() {
     buildNavPills(document.getElementById("pager-nav"));
-    buildNavPills(document.getElementById("hud-floating-nav"));
+    buildNavPills(document.getElementById("hud-floating-pages"));
   }
 
   function updateActiveNavPill(idx) {
     currentPageIdx = idx;
-    document.querySelectorAll("#pager-nav .pager-pill, #hud-floating-nav .pager-pill").forEach((pill, i) => {
+    document.querySelectorAll("#pager-nav .pager-pill, #hud-floating-pages .pager-pill").forEach((pill, i) => {
       const total = getVisiblePages().length || 1;
       pill.classList.toggle("active", (i % total) === idx);
     });
+  }
+
+  function initHudQuickControls() {
+    if (isDeckMode) return;
+    const faceBtn = document.getElementById("hud-quick-face");
+    const palBtn = document.getElementById("hud-quick-palette");
+    const nightBtn = document.getElementById("hud-quick-night");
+
+    if (faceBtn) {
+      faceBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const curIdx = Math.max(0, FACE_ORDER.indexOf(currentTheme.clock_face));
+        const nextFace = FACE_ORDER[(curIdx + 1) % FACE_ORDER.length];
+        applyTheme({ clock_face: nextFace });
+        showFaceToast(nextFace);
+        showHudChrome();
+        if (ws && ws.readyState === WebSocket.OPEN && clientTier === "wired") {
+          ws.send(JSON.stringify({ type: "set_theme", theme: { clock_face: nextFace } }));
+        }
+      });
+    }
+    if (palBtn) {
+      palBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const curIdx = Math.max(0, PALETTE_ORDER.indexOf(currentTheme.palette));
+        const nextPal = PALETTE_ORDER[(curIdx + 1) % PALETTE_ORDER.length];
+        applyTheme({ palette: nextPal });
+        showHudChrome();
+        if (ws && ws.readyState === WebSocket.OPEN && clientTier === "wired") {
+          ws.send(JSON.stringify({ type: "set_theme", theme: { palette: nextPal } }));
+        }
+      });
+    }
+    if (nightBtn) {
+      nightBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const curIdx = Math.max(0, NIGHT_ORDER.indexOf(currentTheme.night_mode));
+        const nextNight = NIGHT_ORDER[(curIdx + 1) % NIGHT_ORDER.length];
+        applyTheme({ night_mode: nextNight });
+        nightBtn.textContent = `NIGHT:${nextNight.toUpperCase()}`;
+        showHudChrome();
+        if (ws && ws.readyState === WebSocket.OPEN && clientTier === "wired") {
+          ws.send(JSON.stringify({ type: "set_theme", theme: { night_mode: nextNight } }));
+        }
+      });
+    }
   }
 
   function goToPage(idx) {
@@ -793,22 +994,32 @@
 
   function onConnected() {
     wsConnected = true;
+    macAwakeFlag = true;
     if (offlineSleepTimer) {
       clearTimeout(offlineSleepTimer);
       offlineSleepTimer = null;
     }
-    if (window.OrbisNative && typeof window.OrbisNative.setKeepScreenOn === "function") {
+    if (isDeckMode && window.OrbisNative && typeof window.OrbisNative.setKeepScreenOn === "function") {
       window.OrbisNative.setKeepScreenOn(true);
     }
+    notifyNativeHostOnline();
+    if (offlineFallbackActive) {
+      offlineFallbackActive = false;
+      applyThemeVisuals();
+    }
+    const tag = document.getElementById("hud-standalone-tag");
+    if (tag) tag.classList.add("hidden");
     setWsStatus(clientTier === "lan" ? "WIFI LIVE" : "USB LIVE", true);
     refreshHudFaultAlert();
   }
 
   function onDisconnected() {
     wsConnected = false;
+    wsDisconnectedAt = Date.now();
+    notifyNativeHostOnline();
     setWsStatus("MAC OFFLINE", false);
     refreshHudFaultAlert();
-    if (!offlineSleepTimer) {
+    if (isDeckMode && !offlineSleepTimer) {
       offlineSleepTimer = setTimeout(() => {
         if (window.OrbisNative && typeof window.OrbisNative.setKeepScreenOn === "function") {
           window.OrbisNative.setKeepScreenOn(false);
@@ -822,11 +1033,23 @@
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const token = new URLSearchParams(location.search).get("token");
     const roleParam = `role=${isDeckMode ? "deck" : "hud"}`;
     const wsQuery = token ? `?token=${encodeURIComponent(token)}&${roleParam}` : `?${roleParam}`;
-    const url = `${proto}//${location.host}/ws${wsQuery}`;
+    let url = "";
+    if (location.protocol === "file:") {
+      let baseWs = "ws://127.0.0.1:8765/ws";
+      if (window.OrbisNative && typeof window.OrbisNative.getBridgeWsUrl === "function") {
+        try {
+          const nativeUrl = String(window.OrbisNative.getBridgeWsUrl() || "").trim();
+          if (nativeUrl) baseWs = nativeUrl;
+        } catch (_) {}
+      }
+      url = baseWs.indexOf("?") >= 0 ? baseWs : `${baseWs}${wsQuery}`;
+    } else {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      url = `${proto}//${location.host}/ws${wsQuery}`;
+    }
     setWsStatus(token || clientTier === "lan" ? "WIFI SYNC..." : "USB SYNC...", false);
 
     try {
@@ -1116,17 +1339,22 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     initModeAndButtons();
+    const saved = loadSavedPrefs();
+    if (saved) {
+      currentTheme = Object.assign({}, currentTheme, saved);
+    }
     if (window.OrbisBurnIn && typeof window.OrbisBurnIn.init === "function") {
       window.OrbisBurnIn.init(!isDeckMode);
     }
-    applyTheme(currentTheme);
+    applyTheme(currentTheme, true);
     initPager();
+    initHudQuickControls();
     initVerticalFaceSwipe();
     initTrackpad();
     updateClock();
     updateNativeSensorStatus();
     setInterval(updateClock, 1000);
-    setInterval(updateNativeSensorStatus, 2500);
+    setInterval(updateNativeSensorStatus, 1000);
     setInterval(updateLocalDeckBattery, 10000);
     connectWS();
   });

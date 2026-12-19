@@ -24,6 +24,7 @@
   "ddc_cache_ttl_sec": 30.0,
   "sleep_sync": true,
   "sleep_phone_on_shutdown": true,
+  "standalone_clock_on_mac_off": true,
   "auto_launch_on_connect": true,
   "auto_switch_webcam": true,
   "webcam_process_name": "Camo Studio",

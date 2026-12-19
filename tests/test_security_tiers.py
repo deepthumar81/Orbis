@@ -516,13 +516,63 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                             "clock_face": "split_blocks",
                             "palette": "lavender",
                             "night_mode": "auto",
+                            "deck_night_mode": "off",
                             "burnin_mesh": "chessboard",
+                            "active_start": "08:00",
+                            "active_end": "24:00",
+                            "power_guard_pct": 35,
+                            "dark_sleep_lux": 2.0,
+                            "dark_sleep_min": 10,
+                            "proximity_wake": True,
                         }
                     ).encode("utf-8"),
                 )
                 self.assertEqual(st_t_ok, 200)
-                self.assertEqual(json.loads(body_t_ok)["theme"]["clock_face"], "split_blocks")
+                t_resp = json.loads(body_t_ok)["theme"]
+                self.assertEqual(t_resp["clock_face"], "split_blocks")
+                self.assertEqual(t_resp["active_end"], "24:00")
+                self.assertEqual(t_resp["power_guard_pct"], 35)
                 self.assertTrue(local_theme.is_file())
+
+                # Invalid active_end rejected
+                st_t_time_bad, _, _ = await _http_raw(
+                    p_wired,
+                    "/api/theme",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=json.dumps({"active_end": "25:99"}).encode("utf-8"),
+                )
+                self.assertEqual(st_t_time_bad, 400)
+
+                # Plugin event bus POST /api/event (Tier-1 wired only)
+                st_ev_lan, _, _ = await _http_raw(
+                    p_lan,
+                    "/api/event?token=deck-test-token-123456",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=json.dumps({"source": "ruview", "type": "presence", "payload": {"occupied": True}}).encode("utf-8"),
+                )
+                self.assertEqual(st_ev_lan, 403)
+
+                st_ev_bad, _, _ = await _http_raw(
+                    p_wired,
+                    "/api/event",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=json.dumps({"source": "bad/id", "type": "presence", "payload": {}}).encode("utf-8"),
+                )
+                self.assertEqual(st_ev_bad, 400)
+
+                st_ev_ok, _, body_ev_ok = await _http_raw(
+                    p_wired,
+                    "/api/event",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                    body=json.dumps({"source": "ruview", "type": "presence", "payload": {"occupied": True}}).encode("utf-8"),
+                )
+                self.assertEqual(st_ev_ok, 200)
+                self.assertEqual(json.loads(body_ev_ok)["key"], "presence:ruview")
+                self.assertIn("presence:ruview", bridge.plugin_state)
             finally:
                 srv_wired.close()
                 srv_lan.close()

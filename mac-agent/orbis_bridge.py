@@ -85,9 +85,17 @@ DEFAULT_THEME_CONFIG: Dict[str, Any] = {
     "duo_right": "calendar",
     "palette": "amber",
     "night_mode": "auto",
+    "deck_night_mode": "off",
     "night_lux_threshold": 3.5,
     "burnin_mesh": "chessboard",
     "auto_hide_controls": True,
+    "standalone_mode": True,
+    "active_start": "08:00",
+    "active_end": "24:00",
+    "power_guard_pct": 35,
+    "dark_sleep_lux": 2.0,
+    "dark_sleep_min": 10,
+    "proximity_wake": True,
 }
 VALID_CLOCK_FACES = frozenset(
     {
@@ -104,6 +112,9 @@ VALID_DUO_RIGHT = frozenset({"calendar", "telemetry", "media"})
 VALID_PALETTES = frozenset({"amber", "lavender", "emerald", "cyan", "coral", "mono"})
 VALID_NIGHT_MODES = frozenset({"auto", "on", "off"})
 VALID_BURNIN_MESH = frozenset({"chessboard", "subtle", "off"})
+VALID_PLUGIN_TYPES = frozenset({"presence", "alert", "widget"})
+TIME_START_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+TIME_END_RE = re.compile(r"^(([01]\d|2[0-3]):([0-5]\d)|24:00)$")
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -197,15 +208,7 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
         return False, "theme_must_be_object"
 
     merged = dict(DEFAULT_THEME_CONFIG)
-    for k in (
-        "clock_face",
-        "duo_right",
-        "palette",
-        "night_mode",
-        "night_lux_threshold",
-        "burnin_mesh",
-        "auto_hide_controls",
-    ):
+    for k in DEFAULT_THEME_CONFIG.keys():
         if k in raw:
             merged[k] = raw[k]
 
@@ -224,6 +227,10 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
     night_mode = str(merged.get("night_mode", "")).strip()
     if night_mode not in VALID_NIGHT_MODES:
         return False, f"invalid_night_mode:{night_mode}"
+
+    deck_night_mode = str(merged.get("deck_night_mode", "off")).strip()
+    if deck_night_mode not in VALID_NIGHT_MODES:
+        return False, f"invalid_deck_night_mode:{deck_night_mode}"
 
     burnin_mesh = str(merged.get("burnin_mesh", "")).strip()
     if burnin_mesh not in VALID_BURNIN_MESH:
@@ -244,14 +251,88 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
     if not isinstance(raw_auto_hide, bool):
         return False, "invalid_auto_hide_controls"
 
+    raw_standalone = merged.get("standalone_mode", True)
+    if not isinstance(raw_standalone, bool):
+        return False, "invalid_standalone_mode"
+
+    active_start = str(merged.get("active_start", "08:00")).strip()
+    if not TIME_START_RE.match(active_start):
+        return False, f"invalid_active_start:{active_start}"
+
+    active_end = str(merged.get("active_end", "24:00")).strip()
+    if not TIME_END_RE.match(active_end):
+        return False, f"invalid_active_end:{active_end}"
+
+    raw_pg = merged.get("power_guard_pct", 35)
+    if isinstance(raw_pg, bool):
+        return False, "invalid_power_guard_pct"
+    try:
+        power_guard_pct = int(raw_pg)
+    except (TypeError, ValueError):
+        return False, "invalid_power_guard_pct"
+    power_guard_pct = max(15, min(80, power_guard_pct))
+
+    raw_dark_lux = merged.get("dark_sleep_lux", 2.0)
+    if isinstance(raw_dark_lux, bool):
+        return False, "invalid_dark_sleep_lux"
+    try:
+        dark_sleep_lux = float(raw_dark_lux)
+    except (TypeError, ValueError):
+        return False, "invalid_dark_sleep_lux"
+    if not math.isfinite(dark_sleep_lux):
+        return False, "invalid_dark_sleep_lux"
+    dark_sleep_lux = round(max(0.5, min(20.0, dark_sleep_lux)), 2)
+
+    raw_dark_min = merged.get("dark_sleep_min", 10)
+    if isinstance(raw_dark_min, bool):
+        return False, "invalid_dark_sleep_min"
+    try:
+        dark_sleep_min = int(raw_dark_min)
+    except (TypeError, ValueError):
+        return False, "invalid_dark_sleep_min"
+    dark_sleep_min = max(1, min(120, dark_sleep_min))
+
+    raw_prox = merged.get("proximity_wake", True)
+    if not isinstance(raw_prox, bool):
+        return False, "invalid_proximity_wake"
+
     return True, {
         "clock_face": clock_face,
         "duo_right": duo_right,
         "palette": palette,
         "night_mode": night_mode,
+        "deck_night_mode": deck_night_mode,
         "night_lux_threshold": thresh,
         "burnin_mesh": burnin_mesh,
         "auto_hide_controls": raw_auto_hide,
+        "standalone_mode": raw_standalone,
+        "active_start": active_start,
+        "active_end": active_end,
+        "power_guard_pct": power_guard_pct,
+        "dark_sleep_lux": dark_sleep_lux,
+        "dark_sleep_min": dark_sleep_min,
+        "proximity_wake": raw_prox,
+    }
+
+
+def validate_plugin_event(raw: Any) -> Tuple[bool, Any]:
+    """Validate incoming localhost plugin events (e.g., RuView presence, alerts, widgets)."""
+    if not isinstance(raw, dict):
+        return False, "event_must_be_object"
+    source = str(raw.get("source", "")).strip()
+    if not DECK_ID_RE.match(source):
+        return False, f"invalid_source:{source}"
+    ev_type = str(raw.get("type", "")).strip()
+    if ev_type not in VALID_PLUGIN_TYPES:
+        return False, f"invalid_event_type:{ev_type}"
+    payload = raw.get("payload", {})
+    if not isinstance(payload, dict):
+        return False, "invalid_payload"
+    return True, {
+        "source": source,
+        "type": ev_type,
+        "ts": int(time.time()),
+        "payload": payload,
     }
 
 
@@ -812,6 +893,7 @@ class OrbisBridge:
         self.monitor_state: Dict[str, Any] = {"available": False}
         self.clients: Set[WSClient] = set()
         self.latest_payload: Dict[str, Any] = {}
+        self.plugin_state: Dict[str, Dict[str, Any]] = {}
         self.trackpad = MacTrackpad()
         self._trackpad_drag_owner: Optional[WSClient] = None
         self._last_awake: Optional[bool] = None
@@ -1245,6 +1327,9 @@ exit 0
             for ser in targets:
                 if webcam_active and ser == self._hud_serial:
                     continue
+                if ser == self._hud_serial and self._standalone_hud_enabled():
+                    LOG.info("Mac asleep/locked -> leaving HUD (%s) in standalone clock mode", ser)
+                    continue
                 await self._run_adb("shell", "input", "keyevent", "223", serial=ser, timeout=2.5)
         else:
             LOG.info("Mac awake/unlocked -> waking connected Android screens (keyevent 224)")
@@ -1361,6 +1446,7 @@ exit 0
             "media": media,
             "phone": phone,
             "monitor": monitor,
+            "plugins": dict(self.plugin_state),
         }
         self.latest_payload = snap
         return snap
@@ -1395,7 +1481,13 @@ exit 0
             "hud_device": phone,
             "phone": phone,
             "monitor": dict(snap.get("monitor") or {}),
+            "plugins": dict(snap.get("plugins") or {}),
         }
+
+    def _standalone_hud_enabled(self) -> bool:
+        return bool(self.cfg.get("standalone_clock_on_mac_off", True)) and bool(
+            self.theme_config.get("standalone_mode", True)
+        )
 
     @staticmethod
     def _is_hard_blocked_on_lan(action: str) -> bool:
@@ -1841,6 +1933,59 @@ exit 0
             )
             return
 
+        if method == "POST" and path == "/api/event":
+            if tier != "wired":
+                await self._send_http(writer, 403, "text/plain", b"Forbidden")
+                return
+            try:
+                content_len = int(headers.get("content-length", "0"))
+            except ValueError:
+                await self._send_http(writer, 400, "text/plain", b"Invalid Content-Length")
+                return
+            if content_len <= 0:
+                await self._send_http(writer, 400, "text/plain", b"Empty Body")
+                return
+            if content_len > 16384:
+                await self._send_http(writer, 413, "text/plain", b"Payload Too Large")
+                return
+            try:
+                raw_body = await asyncio.wait_for(
+                    reader.readexactly(content_len), timeout=5.0
+                )
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                await self._send_http(writer, 400, "text/plain", b"Invalid JSON")
+                return
+
+            ok_e, ev = validate_plugin_event(parsed)
+            if not ok_e:
+                await self._send_http(
+                    writer,
+                    400,
+                    "application/json",
+                    json.dumps({"ok": False, "error": ev}).encode("utf-8"),
+                )
+                return
+
+            key = f"{ev['type']}:{ev['source']}"
+            self.plugin_state[key] = ev
+            if self.latest_payload:
+                self.latest_payload["plugins"] = dict(self.plugin_state)
+            ev_msg = json.dumps({"type": "plugin_event", "event": ev}, separators=(",", ":"))
+            for client in list(self.clients):
+                if client.role == "hud":
+                    try:
+                        await client.send_text(ev_msg)
+                    except Exception:
+                        pass
+            await self._send_http(
+                writer,
+                200,
+                "application/json",
+                json.dumps({"ok": True, "key": key, "event": ev}).encode("utf-8"),
+            )
+            return
+
         if method != "GET":
             await self._send_http(writer, 405, "text/plain", b"Method Not Allowed")
             return
@@ -2181,6 +2326,9 @@ exit 0
                 LOG.info("Bridge stopping via SIGTERM -> turning Android screens OFF")
                 for ser in self._connected_serials:
                     if self._last_webcam_active and ser == self._hud_serial:
+                        continue
+                    if ser == self._hud_serial and self._standalone_hud_enabled():
+                        LOG.info("Mac stopping -> leaving HUD (%s) in standalone clock mode", ser)
                         continue
                     await run_cmd(*self._adb_cmd(ser, "shell", "input", "keyevent", "223"), timeout=2.0)
 

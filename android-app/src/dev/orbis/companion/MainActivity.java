@@ -17,6 +17,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -28,41 +29,86 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import org.json.JSONObject;
+
+import java.util.Calendar;
+
 /**
- * Orbis Android Companion Shell (v0.2.0).
+ * Orbis Android Companion Shell (v0.4.0 — Autonomous Core).
  *
- * - True immersive fullscreen on Android 8.0+ (API 26-34).
- * - Pure #000000 background to prevent AMOLED startup flash.
- * - Hardware ambient light sensor (Sensor.TYPE_LIGHT, non-root) driving a
- *   smoothed, OLED-safe capped brightness curve (min 0.05, hard max cap 0.38).
- * - Dynamic FLAG_KEEP_SCREEN_ON: automatically released when Mac disconnects
- *   so the AMOLED screen sleeps cleanly after Mac shutdown instead of staying lit.
- * - Wake-over-lockscreen support (API 27+) for hands-free Mac boot/wake recovery.
- * - Zero camera, mic, or screen-recording APIs touched.
+ * - Offline-first HUD: loads bundled ui/ directly from file:///android_asset/ui/index.html
+ *   so clock, 7 faces, Monday calendar, palettes, Night Mode, and Chessboard OLED protection
+ *   work immediately with Mac ON or OFF (no "Waiting for Mac bridge" lock-out).
+ * - Fixes ON_CHANGE light-sensor EMA freeze via 1-second convergence ticker + rawLux getter.
+ * - P0-P5 Power & Schedule State Engine:
+ *     P0: Battery guard (<= 35% on battery) or >= 40C forces sleep & pauses proximity.
+ *     P1: Connected awake host keeps OLED active.
+ *     P2: Proximity hand-wave (NEAR -> FAR in 0.15-1.2s) triggers 2-min peek wake.
+ *     P3: Outside active hours (08:00-24:00) or < 2 lux for 10 min when host is OFF -> sleep.
+ *     P4: AlarmManager morning auto-wake at active_start (guarded by battery safety).
+ *     P5: Daytime standalone clock stays awake cleanly inside active hours.
+ * - Strict Camo safety: unregisters ALL sensors in onPause() whenever screen stays interactive
+ *   (i.e. another foreground app such as Camo Studio opened). Zero camera/mic permissions.
  */
 public class MainActivity extends Activity implements SensorEventListener {
 
     private static final String ORBIS_BASE_URL = "http://127.0.0.1:8765/";
+    private static final String BUNDLED_HUD_URL = "file:///android_asset/ui/index.html";
+    private static final String DEFAULT_HUD_WS_URL = "ws://127.0.0.1:8765/ws?role=hud";
     private static final String PREFS_NAME = "orbis_prefs";
     private static final String PREF_SAVED_URL = "saved_url";
+    private static final String PREF_LOCAL_THEME = "local_theme_json";
+
     private static final float FALLBACK_BRIGHTNESS = 0.20f;
     private static final long RETRY_DELAY_MS = 3000L;
     private static final long WAITING_SLEEP_TIMEOUT_MS = 20000L;
+    private static final long TICK_MS = 1000L;
+    private static final long OFFLINE_NIGHT_GRACE_MS = 10L * 60L * 1000L;
+    private static final long PEEK_DURATION_MS = 120L * 1000L;
+    private static final long WAVE_MIN_MS = 150L;
+    private static final long WAVE_MAX_MS = 1200L;
+    private static final long COVER_SLEEP_MS = 5000L;
 
     private WebView webView;
     private SensorManager sensorManager;
     private Sensor lightSensor;
+    private Sensor proximitySensor;
+    private PowerManager powerManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    private String targetUrl = ORBIS_BASE_URL;
-    private String targetOrigin = "http://127.0.0.1:8765";
+    private boolean isHudMode = true;
+    private String targetUrl = BUNDLED_HUD_URL;
+    private String targetOrigin = "file:///android_asset";
+    private String bridgeWsUrl = DEFAULT_HUD_WS_URL;
+
     private boolean autoBrightnessEnabled = true;
-    private float minBrightnessCap = 0.08f;  // ~35 nits dark room floor
-    private float maxBrightnessCap = 0.42f;  // ~180 nits hard OLED safety cap
+    private float minBrightnessCap = 0.08f;
+    private float maxBrightnessCap = 0.42f;
     private float currentBrightness = FALLBACK_BRIGHTNESS;
     private float smoothedLux = -1f;
     private float rawLux = -1f;
     private boolean waitingForBridge = false;
+
+    // Autonomous power policy (persisted in SharedPreferences)
+    private boolean policyStandalone = true;
+    private String policyActiveStart = "08:00";
+    private String policyActiveEnd = "24:00";
+    private int policyPowerGuardPct = 35;
+    private float policyDarkSleepLux = 2.0f;
+    private int policyDarkSleepMin = 10;
+    private boolean policyProximityWake = true;
+
+    // Runtime state machine tracking
+    private volatile boolean hostOnline = false;
+    private long hostOfflineSinceMs = 0L;
+    private long darkSinceMs = 0L;
+    private long peekUntilMs = 0L;
+    private long nearSinceMs = 0L;
+    private boolean proxRegistered = false;
+    private boolean lightRegistered = false;
+    private boolean inPowerGuardSleep = false;
+    private boolean lastKeepScreenOn = true;
+    private String lastPowerState = "BOOT";
 
     private final Runnable retryLoad = new Runnable() {
         @Override
@@ -76,10 +122,21 @@ public class MainActivity extends Activity implements SensorEventListener {
     private final Runnable releaseWakeOnOffline = new Runnable() {
         @Override
         public void run() {
-            if (waitingForBridge) {
+            if (waitingForBridge && !isHudMode) {
                 setKeepScreenOnInternal(false);
                 applyWindowBrightness(0.02f);
             }
+        }
+    };
+
+    private final Runnable policyTicker = new Runnable() {
+        @Override
+        public void run() {
+            convergeLightAndBrightness();
+            if (isHudMode) {
+                evaluatePowerState();
+            }
+            handler.postDelayed(this, TICK_MS);
         }
     };
 
@@ -88,7 +145,6 @@ public class MainActivity extends Activity implements SensorEventListener {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Allow hands-free wake into Orbis after Mac boot/unlock (API 27+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
             setTurnScreenOn(true);
@@ -99,13 +155,18 @@ public class MainActivity extends Activity implements SensorEventListener {
             getWindow().addFlags(legacyFlags);
         }
 
-        setKeepScreenOnInternal(true);
-        applyWindowBrightness(FALLBACK_BRIGHTNESS);
+        loadPolicyFromPrefs();
+        hostOfflineSinceMs = System.currentTimeMillis();
 
+        powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         if (sensorManager != null) {
             lightSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+            proximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY);
         }
+
+        setKeepScreenOnInternal(true);
+        applyWindowBrightness(FALLBACK_BRIGHTNESS);
 
         webView = new WebView(this);
         webView.setBackgroundColor(Color.BLACK);
@@ -116,6 +177,8 @@ public class MainActivity extends Activity implements SensorEventListener {
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(true);
+        settings.setAllowFileAccessFromFileURLs(false);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
         settings.setMediaPlaybackRequiresUserGesture(false);
 
@@ -123,11 +186,16 @@ public class MainActivity extends Activity implements SensorEventListener {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (url != null && targetOrigin != null && url.startsWith(targetOrigin)) {
+                if (url != null && (url.startsWith("file:///android_asset")
+                        || (targetOrigin != null && url.startsWith(targetOrigin)))) {
                     waitingForBridge = false;
                     handler.removeCallbacks(retryLoad);
                     handler.removeCallbacks(releaseWakeOnOffline);
-                    setKeepScreenOnInternal(true);
+                    if (isHudMode) {
+                        evaluatePowerState();
+                    } else {
+                        setKeepScreenOnInternal(true);
+                    }
                     if (autoBrightnessEnabled && smoothedLux >= 0f) {
                         applyWindowBrightness(mapLuxToBrightness(smoothedLux));
                     }
@@ -137,7 +205,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             @Override
             public void onReceivedError(
                     WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request != null && request.isForMainFrame()) {
+                if (!isHudMode && request != null && request.isForMainFrame()) {
                     showWaitingScreen();
                 }
             }
@@ -146,16 +214,120 @@ public class MainActivity extends Activity implements SensorEventListener {
         setContentView(webView);
         applyImmersiveMode();
         updateTargetUrl(resolveUrlFromIntent(getIntent()));
+        handleWakeIntent(getIntent());
+        if (isHudMode) {
+            MorningWakeReceiver.scheduleNextMorningWake(this, policyStandalone, policyActiveStart);
+        }
         webView.loadUrl(targetUrl);
+        handler.postDelayed(policyTicker, TICK_MS);
+    }
+
+    private void handleWakeIntent(Intent intent) {
+        if (intent != null && intent.getBooleanExtra("from_morning_wake", false)) {
+            peekUntilMs = System.currentTimeMillis() + PEEK_DURATION_MS;
+            setKeepScreenOnInternal(true);
+        }
+    }
+
+    private void loadPolicyFromPrefs() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        policyStandalone = prefs.getBoolean("policy_standalone", true);
+        policyActiveStart = prefs.getString("policy_active_start", "08:00");
+        policyActiveEnd = prefs.getString("policy_active_end", "24:00");
+        policyPowerGuardPct = prefs.getInt("policy_power_guard_pct", 35);
+        policyDarkSleepLux = prefs.getFloat("policy_dark_sleep_lux", 2.0f);
+        policyDarkSleepMin = prefs.getInt("policy_dark_sleep_min", 10);
+        policyProximityWake = prefs.getBoolean("policy_proximity_wake", true);
+    }
+
+    private void savePolicyJson(String rawJson) {
+        if (rawJson == null || rawJson.trim().isEmpty()) {
+            return;
+        }
+        try {
+            JSONObject obj = new JSONObject(rawJson);
+            if (obj.has("standalone_mode")) {
+                policyStandalone = obj.optBoolean("standalone_mode", true);
+            }
+            if (obj.has("active_start")) {
+                String s = obj.optString("active_start", "08:00").trim();
+                if (s.matches("^([01]\\d|2[0-3]):[0-5]\\d$")) {
+                    policyActiveStart = s;
+                }
+            }
+            if (obj.has("active_end")) {
+                String e = obj.optString("active_end", "24:00").trim();
+                if (e.matches("^(([01]\\d|2[0-3]):[0-5]\\d|24:00)$")) {
+                    policyActiveEnd = e;
+                }
+            }
+            if (obj.has("power_guard_pct")) {
+                policyPowerGuardPct = Math.max(15, Math.min(80, obj.optInt("power_guard_pct", 35)));
+            }
+            if (obj.has("dark_sleep_lux")) {
+                policyDarkSleepLux = (float) Math.max(0.5, Math.min(20.0, obj.optDouble("dark_sleep_lux", 2.0)));
+            }
+            if (obj.has("dark_sleep_min")) {
+                policyDarkSleepMin = Math.max(1, Math.min(120, obj.optInt("dark_sleep_min", 10)));
+            }
+            if (obj.has("proximity_wake")) {
+                policyProximityWake = obj.optBoolean("proximity_wake", true);
+            }
+
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            prefs.edit()
+                    .putBoolean("policy_standalone", policyStandalone)
+                    .putString("policy_active_start", policyActiveStart)
+                    .putString("policy_active_end", policyActiveEnd)
+                    .putInt("policy_power_guard_pct", policyPowerGuardPct)
+                    .putFloat("policy_dark_sleep_lux", policyDarkSleepLux)
+                    .putInt("policy_dark_sleep_min", policyDarkSleepMin)
+                    .putBoolean("policy_proximity_wake", policyProximityWake)
+                    .apply();
+
+            if (isHudMode) {
+                MorningWakeReceiver.scheduleNextMorningWake(this, policyStandalone, policyActiveStart);
+                updateProximityRegistration();
+                evaluatePowerState();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private void updateTargetUrl(String url) {
         targetUrl = url;
-        targetOrigin = extractOrigin(url);
-        if (!url.startsWith(ORBIS_BASE_URL)) {
-            maxBrightnessCap = 0.35f;
-        } else {
+        if (url.startsWith("file:///android_asset")) {
+            isHudMode = true;
+            targetOrigin = "file:///android_asset";
+            bridgeWsUrl = DEFAULT_HUD_WS_URL;
             maxBrightnessCap = 0.42f;
+        } else if (url.startsWith(ORBIS_BASE_URL) && !url.contains("mode=deck")) {
+            isHudMode = true;
+            targetUrl = BUNDLED_HUD_URL;
+            targetOrigin = "file:///android_asset";
+            bridgeWsUrl = DEFAULT_HUD_WS_URL;
+            maxBrightnessCap = 0.42f;
+        } else {
+            isHudMode = false;
+            targetOrigin = extractOrigin(url);
+            bridgeWsUrl = buildWsFromHttp(url);
+            maxBrightnessCap = 0.35f;
+        }
+    }
+
+    private static String buildWsFromHttp(String httpUrl) {
+        try {
+            Uri uri = Uri.parse(httpUrl);
+            String host = uri.getHost();
+            int port = uri.getPort();
+            String token = uri.getQueryParameter("token");
+            String base = "ws://" + host + (port > 0 ? (":" + port) : "") + "/ws?role=deck";
+            if (token != null && !token.isEmpty()) {
+                return base + "&token=" + Uri.encode(token);
+            }
+            return base;
+        } catch (Exception e) {
+            return DEFAULT_HUD_WS_URL;
         }
     }
 
@@ -235,22 +407,25 @@ public class MainActivity extends Activity implements SensorEventListener {
                 return ORBIS_BASE_URL + "?mode=deck";
             }
             if ("hud".equalsIgnoreCase(mode)) {
-                return ORBIS_BASE_URL;
+                return BUNDLED_HUD_URL;
             }
         }
         String saved = prefs.getString(PREF_SAVED_URL, null);
         if (saved != null && isAllowedLocalOrPrivateUrl(saved)) {
             return saved;
         }
-        return ORBIS_BASE_URL;
+        return BUNDLED_HUD_URL;
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        handleWakeIntent(intent);
         String nextUrl = resolveUrlFromIntent(intent);
-        if (!nextUrl.equals(targetUrl)) {
+        String resolvedTarget = nextUrl.startsWith(ORBIS_BASE_URL) && !nextUrl.contains("mode=deck")
+                ? BUNDLED_HUD_URL : nextUrl;
+        if (!resolvedTarget.equals(targetUrl)) {
             updateTargetUrl(nextUrl);
             if (webView != null) {
                 webView.loadUrl(targetUrl);
@@ -286,14 +461,6 @@ public class MainActivity extends Activity implements SensorEventListener {
         }
     }
 
-    /**
-     * Maps ambient room lux (calibrated on MN78911DKDN indoor readings) to an
-     * OLED-safe hardware window brightness with hard caps:
-     *   0-2 lux    (dark room)       -> minCap (0.08 / ~35 nits)
-     *   2-20 lux   (indoor lit desk) -> 0.08 .. 0.28 (~35-120 nits; 10 lux -> ~0.22)
-     *   20-100 lux (bright room)     -> 0.28 .. 0.36 (~120-155 nits)
-     *   100+ lux   (daylight)        -> 0.36 .. maxCap (hard capped at 0.42 / ~180 nits)
-     */
     private float mapLuxToBrightness(float lux) {
         float l = Math.max(0f, lux);
         float target;
@@ -312,23 +479,230 @@ public class MainActivity extends Activity implements SensorEventListener {
         return Math.max(minBrightnessCap, Math.min(maxBrightnessCap, target));
     }
 
-    @Override
-    public void onSensorChanged(SensorEvent event) {
-        if (event == null || event.sensor == null || event.sensor.getType() != Sensor.TYPE_LIGHT) {
+    private void convergeLightAndBrightness() {
+        if (rawLux < 0f) {
             return;
         }
-        rawLux = Math.max(0f, event.values[0]);
         if (smoothedLux < 0f) {
             smoothedLux = rawLux;
         } else {
-            // Smooth ambient changes to prevent flicker from shadows or monitor flashes
-            smoothedLux = (0.25f * rawLux) + (0.75f * smoothedLux);
+            float delta = rawLux - smoothedLux;
+            if (Math.abs(delta) <= 0.15f) {
+                smoothedLux = rawLux;
+            } else {
+                // Time-based convergence fixes ON_CHANGE light sensors getting stuck after 1 event
+                smoothedLux += delta * 0.35f;
+            }
         }
-
-        if (autoBrightnessEnabled && !waitingForBridge) {
+        if (autoBrightnessEnabled && !waitingForBridge && !inPowerGuardSleep && lastKeepScreenOn) {
             float target = mapLuxToBrightness(smoothedLux);
             if (Math.abs(target - currentBrightness) >= 0.015f) {
                 applyWindowBrightness(target);
+            }
+        }
+    }
+
+    private boolean isWithinActiveHours() {
+        int startMin = parseHhMm(policyActiveStart, 8 * 60);
+        int endMin = parseHhMm(policyActiveEnd, 24 * 60);
+        Calendar cal = Calendar.getInstance();
+        int nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE);
+        if (startMin == endMin) {
+            return true;
+        }
+        if (startMin < endMin) {
+            return nowMin >= startMin && nowMin < endMin;
+        }
+        return nowMin >= startMin || nowMin < endMin;
+    }
+
+    private static int parseHhMm(String s, int fallback) {
+        if (s == null) {
+            return fallback;
+        }
+        String t = s.trim();
+        if ("24:00".equals(t)) {
+            return 24 * 60;
+        }
+        String[] parts = t.split(":");
+        if (parts.length != 2) {
+            return fallback;
+        }
+        try {
+            return Integer.parseInt(parts[0]) * 60 + Integer.parseInt(parts[1]);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private int readLocalBatteryPct() {
+        Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (bat == null) {
+            return -1;
+        }
+        int level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+        return (level >= 0 && scale > 0) ? Math.round(level * 100f / scale) : -1;
+    }
+
+    private boolean readLocalCharging() {
+        Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (bat == null) {
+            return false;
+        }
+        int status = bat.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        int plugged = bat.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+        return status == BatteryManager.BATTERY_STATUS_CHARGING
+                || status == BatteryManager.BATTERY_STATUS_FULL
+                || plugged > 0;
+    }
+
+    private float readLocalBatteryTempC() {
+        Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (bat == null) {
+            return -1f;
+        }
+        int tenths = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+        return tenths >= 0 ? tenths / 10.0f : -1f;
+    }
+
+    private void evaluatePowerState() {
+        long now = System.currentTimeMillis();
+        int pct = readLocalBatteryPct();
+        boolean charging = readLocalCharging();
+        float tempC = readLocalBatteryTempC();
+
+        // P0: Hard Battery / Thermal Safety
+        if ((!charging && pct >= 0 && pct <= policyPowerGuardPct) || tempC >= 40.0f) {
+            inPowerGuardSleep = true;
+            lastPowerState = "P0_GUARD_SLEEP";
+            darkSinceMs = 0L;
+            setKeepScreenOnInternal(false);
+            applyWindowBrightness(0.01f);
+            unregisterProximity();
+            return;
+        }
+        if (inPowerGuardSleep) {
+            inPowerGuardSleep = false;
+            updateProximityRegistration();
+        }
+
+        // P1: Host Active (Mac awake)
+        if (hostOnline) {
+            lastPowerState = "P1_HOST_ACTIVE";
+            hostOfflineSinceMs = 0L;
+            darkSinceMs = 0L;
+            setKeepScreenOnInternal(true);
+            return;
+        }
+        if (hostOfflineSinceMs == 0L) {
+            hostOfflineSinceMs = now;
+        }
+
+        // P2: Proximity Hand-Wave Peek
+        if (now < peekUntilMs) {
+            lastPowerState = "P2_PROX_PEEK";
+            setKeepScreenOnInternal(true);
+            return;
+        }
+
+        if (!policyStandalone) {
+            lastPowerState = "STANDALONE_OFF";
+            setKeepScreenOnInternal(false);
+            applyWindowBrightness(0.01f);
+            return;
+        }
+
+        // P3: Outside Active Hours (after 10-min grace) -> sleep cleanly
+        long offlineElapsed = now - hostOfflineSinceMs;
+        if (!isWithinActiveHours()) {
+            if (offlineElapsed >= OFFLINE_NIGHT_GRACE_MS) {
+                lastPowerState = "P3_NIGHT_SLEEP";
+                setKeepScreenOnInternal(false);
+                applyWindowBrightness(0.01f);
+                return;
+            }
+            lastPowerState = "P3_NIGHT_GRACE";
+            setKeepScreenOnInternal(true);
+            return;
+        }
+
+        // P3b: Dark-Room Auto-Sleep inside Active Hours when Host OFF
+        if (rawLux >= 0f && rawLux < policyDarkSleepLux) {
+            if (darkSinceMs == 0L) {
+                darkSinceMs = now;
+            }
+            if (now - darkSinceMs >= policyDarkSleepMin * 60L * 1000L) {
+                lastPowerState = "P3_DARK_SLEEP";
+                setKeepScreenOnInternal(false);
+                applyWindowBrightness(0.01f);
+                return;
+            }
+        } else {
+            darkSinceMs = 0L;
+        }
+
+        // P5: Daytime Standalone Clock
+        lastPowerState = "P5_STANDALONE_ON";
+        setKeepScreenOnInternal(true);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void wakeForPeek() {
+        long now = System.currentTimeMillis();
+        peekUntilMs = now + PEEK_DURATION_MS;
+        lastPowerState = "P2_PROX_PEEK";
+        try {
+            if (powerManager != null && !powerManager.isInteractive()) {
+                PowerManager.WakeLock wl = powerManager.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "orbis:prox_peek");
+                wl.setReferenceCounted(false);
+                wl.acquire(3000L);
+            }
+        } catch (Exception ignored) {
+        }
+        setKeepScreenOnInternal(true);
+        if (smoothedLux >= 0f) {
+            applyWindowBrightness(mapLuxToBrightness(smoothedLux));
+        } else {
+            applyWindowBrightness(FALLBACK_BRIGHTNESS);
+        }
+    }
+
+    @Override
+    public void onSensorChanged(SensorEvent event) {
+        if (event == null || event.sensor == null) {
+            return;
+        }
+        int type = event.sensor.getType();
+        if (type == Sensor.TYPE_LIGHT) {
+            rawLux = Math.max(0f, event.values[0]);
+            if (smoothedLux < 0f) {
+                smoothedLux = rawLux;
+            }
+            return;
+        }
+        if (type == Sensor.TYPE_PROXIMITY && isHudMode && policyProximityWake && !inPowerGuardSleep) {
+            float dist = event.values[0];
+            float maxRange = event.sensor.getMaximumRange();
+            boolean isNear = dist < Math.min(3.5f, maxRange);
+            long now = System.currentTimeMillis();
+            if (isNear) {
+                if (nearSinceMs == 0L) {
+                    nearSinceMs = now;
+                } else if (!hostOnline && (now - nearSinceMs >= COVER_SLEEP_MS)) {
+                    peekUntilMs = 0L;
+                    setKeepScreenOnInternal(false);
+                }
+            } else {
+                if (nearSinceMs > 0L) {
+                    long held = now - nearSinceMs;
+                    nearSinceMs = 0L;
+                    if (held >= WAVE_MIN_MS && held <= WAVE_MAX_MS) {
+                        wakeForPeek();
+                    }
+                }
             }
         }
     }
@@ -338,7 +712,36 @@ public class MainActivity extends Activity implements SensorEventListener {
         // No-op
     }
 
+    private void updateProximityRegistration() {
+        if (sensorManager == null || proximitySensor == null) {
+            return;
+        }
+        boolean want = isHudMode && policyProximityWake && !inPowerGuardSleep;
+        if (want && !proxRegistered) {
+            sensorManager.registerListener(this, proximitySensor, SensorManager.SENSOR_DELAY_NORMAL);
+            proxRegistered = true;
+        } else if (!want && proxRegistered) {
+            sensorManager.unregisterListener(this, proximitySensor);
+            proxRegistered = false;
+        }
+    }
+
+    private void unregisterProximity() {
+        if (sensorManager != null && proximitySensor != null && proxRegistered) {
+            sensorManager.unregisterListener(this, proximitySensor);
+            proxRegistered = false;
+        }
+    }
+
+    private void unregisterLight() {
+        if (sensorManager != null && lightSensor != null && lightRegistered) {
+            sensorManager.unregisterListener(this, lightSensor);
+            lightRegistered = false;
+        }
+    }
+
     private void setKeepScreenOnInternal(boolean keepOn) {
+        lastKeepScreenOn = keepOn;
         if (keepOn) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
@@ -380,18 +783,30 @@ public class MainActivity extends Activity implements SensorEventListener {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
-        if (sensorManager != null && lightSensor != null) {
+        if (sensorManager != null && lightSensor != null && !lightRegistered) {
             sensorManager.registerListener(this, lightSensor, SensorManager.SENSOR_DELAY_NORMAL);
+            lightRegistered = true;
         }
-        if (waitingForBridge && webView != null) {
+        updateProximityRegistration();
+        if (isHudMode) {
+            evaluatePowerState();
+        }
+        if (waitingForBridge && !isHudMode && webView != null) {
             webView.loadUrl(targetUrl);
         }
     }
 
     @Override
     protected void onPause() {
-        if (sensorManager != null) {
-            sensorManager.unregisterListener(this);
+        boolean screenInteractive = powerManager == null || powerManager.isInteractive();
+        // If another app (e.g., Camo Studio) took focus while screen is ON, release ALL sensors!
+        if (screenInteractive || inPowerGuardSleep || !isHudMode) {
+            unregisterLight();
+            unregisterProximity();
+        } else {
+            unregisterLight();
+            // Keep wake-up proximity active only while screen slept inside Orbis HUD
+            updateProximityRegistration();
         }
         super.onPause();
     }
@@ -408,9 +823,9 @@ public class MainActivity extends Activity implements SensorEventListener {
     protected void onDestroy() {
         handler.removeCallbacks(retryLoad);
         handler.removeCallbacks(releaseWakeOnOffline);
-        if (sensorManager != null) {
-            sensorManager.unregisterListener(this);
-        }
+        handler.removeCallbacks(policyTicker);
+        unregisterLight();
+        unregisterProximity();
         if (webView != null) {
             webView.destroy();
             webView = null;
@@ -422,6 +837,11 @@ public class MainActivity extends Activity implements SensorEventListener {
         @JavascriptInterface
         public boolean isNativeApp() {
             return true;
+        }
+
+        @JavascriptInterface
+        public String getBridgeWsUrl() {
+            return bridgeWsUrl;
         }
 
         @JavascriptInterface
@@ -469,8 +889,56 @@ public class MainActivity extends Activity implements SensorEventListener {
         }
 
         @JavascriptInterface
+        public float getRawAmbientLux() {
+            return rawLux;
+        }
+
+        @JavascriptInterface
         public void setKeepScreenOn(final boolean keepOn) {
-            runOnUiThread(() -> setKeepScreenOnInternal(keepOn));
+            if (!isHudMode) {
+                runOnUiThread(() -> setKeepScreenOnInternal(keepOn));
+            }
+        }
+
+        @JavascriptInterface
+        public void setHostOnline(final boolean online) {
+            runOnUiThread(() -> {
+                hostOnline = online;
+                if (online) {
+                    hostOfflineSinceMs = 0L;
+                    darkSinceMs = 0L;
+                } else if (hostOfflineSinceMs == 0L) {
+                    hostOfflineSinceMs = System.currentTimeMillis();
+                }
+                if (isHudMode) {
+                    evaluatePowerState();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void setPowerPolicy(final String rawJson) {
+            runOnUiThread(() -> savePolicyJson(rawJson));
+        }
+
+        @JavascriptInterface
+        public void saveLocalPrefs(final String rawJson) {
+            if (rawJson != null) {
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putString(PREF_LOCAL_THEME, rawJson)
+                        .apply();
+            }
+        }
+
+        @JavascriptInterface
+        public String loadLocalPrefs() {
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_LOCAL_THEME, "");
+        }
+
+        @JavascriptInterface
+        public String getPowerStateSummary() {
+            return lastPowerState;
         }
 
         @JavascriptInterface
@@ -480,39 +948,17 @@ public class MainActivity extends Activity implements SensorEventListener {
 
         @JavascriptInterface
         public int getLocalBatteryPct() {
-            Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            if (bat == null) {
-                return -1;
-            }
-            int level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-            int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
-            if (level < 0 || scale <= 0) {
-                return -1;
-            }
-            return Math.round(level * 100f / scale);
+            return readLocalBatteryPct();
         }
 
         @JavascriptInterface
         public boolean isLocalCharging() {
-            Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            if (bat == null) {
-                return false;
-            }
-            int status = bat.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-            int plugged = bat.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-            return status == BatteryManager.BATTERY_STATUS_CHARGING
-                    || status == BatteryManager.BATTERY_STATUS_FULL
-                    || plugged > 0;
+            return readLocalCharging();
         }
 
         @JavascriptInterface
         public float getLocalBatteryTempC() {
-            Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            if (bat == null) {
-                return -1f;
-            }
-            int tenths = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
-            return tenths >= 0 ? tenths / 10.0f : -1f;
+            return readLocalBatteryTempC();
         }
     }
 }

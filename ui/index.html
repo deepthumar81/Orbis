@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#000000" />
   <meta name="mobile-web-app-capable" content="yes" />
   <title>Orbis</title>
-  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="./style.css" />
 </head>
 <body data-palette="amber" data-clock-face="duo_perimeter" data-duo-right="calendar">
   <div id="burnin-stage" class="stage">
@@ -366,8 +366,15 @@
     <!-- Alert-Only Health Pill for Moto HUD (hidden whenever system health is normal) -->
     <div id="hud-alert-pill" class="hud-alert-pill hidden" role="status"></div>
 
-    <!-- Floating Auto-Hide Switcher Pill for Moto HUD (hidden until tap or MONITOR page) -->
-    <nav id="hud-floating-nav" class="hud-floating-nav auto-chrome hidden" aria-label="HUD Page Switcher"></nav>
+    <!-- Floating Auto-Hide Switcher & Offline Quick-Control Pill for Moto HUD -->
+    <div id="hud-floating-nav" class="hud-floating-nav auto-chrome" aria-label="HUD Controls">
+      <div id="hud-floating-pages" class="hud-floating-pages"></div>
+      <span class="hud-nav-sep">|</span>
+      <button id="hud-quick-face" class="hud-quick-btn" type="button">FACE</button>
+      <button id="hud-quick-palette" class="hud-quick-btn" type="button">THEME</button>
+      <button id="hud-quick-night" class="hud-quick-btn" type="button">NIGHT</button>
+      <span id="hud-standalone-tag" class="hud-standalone-tag hidden">STANDALONE</span>
+    </div>
 
     <!-- Bottom Footer (Visible in Deck Mode; hidden in Moto HUD for full-screen clarity) -->
     <footer id="deck-footer" class="status-bar deck-only-footer">
@@ -386,7 +393,7 @@
     </footer>
   </div>
 
-  <script src="/burnin.js"></script>
-  <script src="/app.js"></script>
+  <script src="./burnin.js"></script>
+  <script src="./app.js"></script>
 </body>
 </html>

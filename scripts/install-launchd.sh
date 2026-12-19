@@ -6,8 +6,14 @@ PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/com.orbis.bridge.plist"
 PYTHON_BIN="$(command -v python3)"
 ADB_DIR="$(dirname "$(command -v adb || echo /opt/homebrew/bin/adb)")"
+USER_UID="$(id -u)"
 
 mkdir -p "$PLIST_DIR"
+
+# Stop any manually started background bridge so launchd owns ports 8765/8766 cleanly
+if [[ -x "$ROOT_DIR/scripts/stop.sh" ]]; then
+  "$ROOT_DIR/scripts/stop.sh" >/dev/null 2>&1 || true
+fi
 
 cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -21,6 +27,8 @@ cat > "$PLIST_PATH" <<EOF
     <string>${PYTHON_BIN}</string>
     <string>${ROOT_DIR}/mac-agent/orbis_bridge.py</string>
   </array>
+  <key>WorkingDirectory</key>
+  <string>${ROOT_DIR}</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
@@ -30,6 +38,8 @@ cat > "$PLIST_PATH" <<EOF
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
   <key>StandardOutPath</key>
   <string>${ROOT_DIR}/orbis.log</string>
   <key>StandardErrorPath</key>
@@ -38,7 +48,10 @@ cat > "$PLIST_PATH" <<EOF
 </plist>
 EOF
 
-launchctl unload "$PLIST_PATH" 2>/dev/null || true
-launchctl load "$PLIST_PATH"
+launchctl bootout "gui/${USER_UID}/com.orbis.bridge" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
+sleep 0.5
+launchctl bootstrap "gui/${USER_UID}" "$PLIST_PATH" 2>/dev/null || launchctl load "$PLIST_PATH"
+launchctl kickstart -k "gui/${USER_UID}/com.orbis.bridge" 2>/dev/null || true
+
 echo "Installed and started user LaunchAgent: $PLIST_PATH"
 echo "To remove completely at any time, run: ./scripts/uninstall.sh"
