@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Orbis Zero-Dependency macOS DDC/CI Monitor Controller.
+"""Orbis Zero-Dependency Cross-Platform DDC/CI Monitor Controller.
 
-Uses macOS IOKit `IOAVService` (DCPAVServiceProxy) over DisplayPort Alt Mode /
-USB-C via Python's built-in `ctypes` — zero pip dependencies and zero external
-binaries required.
+On macOS: uses IOKit `IOAVService` (DCPAVServiceProxy) over DisplayPort Alt
+Mode / USB-C via Python's built-in `ctypes` — zero pip dependencies and zero
+external binaries required.
+
+On Linux: wraps standard `ddcutil` with cached `--bus N` detection (never
+blindly probes raw motherboard/SMBus `/dev/i2c-*` buses) and enforces the exact
+same VCP allowlist, bounds checks, and EEPROM write cooldowns.
 
 Verified against Acer Nitro XV275K P5 (MCCS 2.1):
   VCP 0x60 Input Source: 0x10=USB-C, 0x11=HDMI 1, 0x12=HDMI 2, 0x0F=DP
@@ -21,6 +25,9 @@ import argparse
 import ctypes
 import json
 import logging
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -212,6 +219,121 @@ class _IOKitDDC:
         return kr, bytes(buf)
 
 
+def parse_ddcutil_detect_bus(output: str) -> Optional[int]:
+    """Extract the first valid external display I2C bus number from `ddcutil detect --brief`."""
+    if not output:
+        return None
+    m = re.search(r"I2C bus:\s*/dev/i2c-(\d+)", output)
+    return int(m.group(1)) if m else None
+
+
+def parse_ddcutil_brief_vcp(output: str, code: int) -> Optional[Tuple[int, int]]:
+    """Parse `ddcutil --brief getvcp 0xXX` into (current_value, max_value)."""
+    if not output:
+        return None
+    target_hex = f"{code & 0xFF:02X}"
+    for line in output.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 4 or parts[0].upper() != "VCP":
+            continue
+        if parts[1].upper() != target_hex:
+            continue
+        kind = parts[2].upper()
+        if kind == "C" and len(parts) >= 5:
+            try:
+                return int(parts[3]), int(parts[4])
+            except ValueError:
+                return None
+        if kind in ("SNC", "SL"):
+            raw_val = parts[3].lower()
+            try:
+                val = int(raw_val[1:], 16) if raw_val.startswith("x") else int(raw_val, 0)
+                return val, 255
+            except ValueError:
+                return None
+    return None
+
+
+class _LinuxDDC:
+    """Thin subprocess wrapper around `ddcutil` with cached display I2C bus."""
+
+    def __init__(self, ddcutil_bin: Optional[str] = None) -> None:
+        resolved = ddcutil_bin or shutil.which("ddcutil")
+        if not resolved:
+            raise RuntimeError("ddcutil_not_found")
+        self._bin = resolved
+        self._bus: Optional[int] = None
+
+    def open_bus(self, force: bool = False) -> Optional[int]:
+        if self._bus is not None and not force:
+            return self._bus
+        try:
+            res = subprocess.run(
+                [self._bin, "detect", "--brief"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            if res.returncode == 0:
+                bus = parse_ddcutil_detect_bus(res.stdout)
+                if bus is not None:
+                    self._bus = bus
+                    return bus
+        except Exception as exc:
+            LOG.debug("ddcutil detect failed: %s", exc)
+        return None
+
+    def get_vcp(self, code: int, retries: int = 2) -> Optional[Tuple[int, int]]:
+        for attempt in range(max(1, retries)):
+            bus = self.open_bus(force=(attempt > 0))
+            if bus is None:
+                return None
+            try:
+                res = subprocess.run(
+                    [self._bin, "--bus", str(bus), "--brief", "getvcp", f"0x{code:02X}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.5,
+                )
+                if res.returncode == 0:
+                    parsed = parse_ddcutil_brief_vcp(res.stdout, code)
+                    if parsed is not None:
+                        return parsed
+            except Exception as exc:
+                LOG.debug("ddcutil getvcp 0x%02X failed: %s", code, exc)
+            time.sleep(0.06)
+        return None
+
+    def set_vcp(self, code: int, value: int, retries: int = 2) -> bool:
+        for attempt in range(max(1, retries)):
+            bus = self.open_bus(force=(attempt > 0))
+            if bus is None:
+                return False
+            try:
+                res = subprocess.run(
+                    [
+                        self._bin,
+                        "--bus",
+                        str(bus),
+                        "setvcp",
+                        f"0x{code:02X}",
+                        f"0x{value:02X}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=4.0,
+                )
+                if res.returncode == 0:
+                    return True
+            except Exception as exc:
+                LOG.debug("ddcutil setvcp 0x%02X=0x%02X failed: %s", code, value, exc)
+            time.sleep(0.08)
+        return False
+
+    def close(self) -> None:
+        return None
+
+
 class DDCController:
     """Thread-safe DDC/CI monitor controller with caching and EEPROM write protection."""
 
@@ -219,6 +341,7 @@ class DDCController:
         self,
         cache_ttl_sec: float = 30.0,
         min_write_interval_sec: float = DEFAULT_MIN_WRITE_INTERVAL_SEC,
+        backend: Optional[Any] = None,
     ) -> None:
         self._lock = threading.Lock()
         self._cache_ttl = cache_ttl_sec
@@ -228,7 +351,7 @@ class DDCController:
         self._last_read_ts = 0.0
         self._last_write_ts: Dict[int, float] = {}
         self._av: Optional[int] = None
-        self._backend: Optional[_IOKitDDC] = None
+        self._backend: Optional[Any] = backend
         self._state: Dict[str, Any] = {
             "available": False,
             "input_code": None,
@@ -240,10 +363,26 @@ class DDCController:
             "preset_code": None,
             "preset": None,
         }
-        try:
-            self._backend = _IOKitDDC()
-        except Exception as exc:
-            LOG.warning("DDC/CI IOKit backend unavailable: %s", exc)
+        if self._backend is None:
+            if sys.platform == "darwin":
+                try:
+                    self._backend = _IOKitDDC()
+                except Exception as exc:
+                    LOG.warning("DDC/CI IOKit backend unavailable: %s", exc)
+            elif sys.platform.startswith("linux"):
+                try:
+                    self._backend = _LinuxDDC()
+                except Exception as exc:
+                    LOG.warning("DDC/CI Linux ddcutil backend unavailable: %s", exc)
+            else:
+                LOG.info("DDC/CI backend not configured for platform: %s", sys.platform)
+
+    def _is_high_level_backend(self) -> bool:
+        return (
+            self._backend is not None
+            and hasattr(self._backend, "get_vcp")
+            and hasattr(self._backend, "set_vcp")
+        )
 
     def _ensure_av(self, reopen: bool = False) -> Optional[int]:
         if self._backend is None:
@@ -257,9 +396,12 @@ class DDCController:
 
     def close(self) -> None:
         with self._lock:
-            if self._backend and self._av:
-                self._backend.release_av_service(self._av)
-                self._av = None
+            if self._backend:
+                if self._av and hasattr(self._backend, "release_av_service"):
+                    self._backend.release_av_service(self._av)
+                    self._av = None
+                elif hasattr(self._backend, "close"):
+                    self._backend.close()
 
     def get_vcp(self, code: int, retries: int = 3) -> Optional[Tuple[int, int]]:
         """Read (current_value, max_value) for a VCP code."""
@@ -270,6 +412,8 @@ class DDCController:
         if isinstance(code, bool) or not isinstance(code, int) or code not in ALLOWED_VCP_CODES:
             LOG.warning("Blocked DDC/CI read for disallowed VCP code: %r", code)
             return None
+        if self._is_high_level_backend():
+            return self._backend.get_vcp(code, retries=min(retries, 2))  # type: ignore[union-attr]
         av = self._ensure_av()
         if not av or self._backend is None:
             return None
@@ -321,6 +465,11 @@ class DDCController:
                 cooldown,
             )
             return False, "rate_limited"
+
+        if self._is_high_level_backend():
+            self._last_write_ts[code] = time.monotonic()
+            ok = bool(self._backend.set_vcp(code, value, retries=min(retries, 2)))  # type: ignore[union-attr]
+            return (True, "ok") if ok else (False, "ddcutil_write_failed")
 
         av = self._ensure_av()
         if not av or self._backend is None:
@@ -470,7 +619,7 @@ class DDCController:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Orbis macOS DDC/CI Monitor Controller CLI")
+    parser = argparse.ArgumentParser(description="Orbis DDC/CI Monitor Controller CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="Read current monitor VCP status (read-only)")
     t = sub.add_parser("test-input-revert", help="Safe 2-way input test: switch to HDMI 1, wait N sec, auto-revert to USB-C")

@@ -51,15 +51,41 @@ from ddc_controller import (
     VCP_BRIGHTNESS,
     VCP_CONTRAST,
 )
-from mac_hid import MacTrackpad, send_media_key
-try:
-    from usb_aoa_reset import (
-        find_aoa_devices,
-        has_usb_adb_interface,
-        reset_aoa_device,
-        reset_usb_adb_device,
-    )
-except Exception:  # pragma: no cover - optional if module removed
+from linux_actions import execute_linux_action
+from linux_telemetry import LinuxTelemetry, detect_linux_host_label
+
+if sys.platform == "darwin":
+    from mac_hid import MacTrackpad, send_media_key
+    try:
+        from usb_aoa_reset import (
+            find_aoa_devices,
+            has_usb_adb_interface,
+            reset_aoa_device,
+            reset_usb_adb_device,
+        )
+    except Exception:  # pragma: no cover - optional if module removed
+        def find_aoa_devices() -> List[Dict[str, Any]]:  # type: ignore[misc]
+            return []
+
+        def has_usb_adb_interface() -> bool:  # type: ignore[misc]
+            return False
+
+        def reset_aoa_device(target_serial: Optional[str] = None) -> Tuple[bool, str]:  # type: ignore[misc]
+            return False, "usb_aoa_reset_unavailable"
+
+        def reset_usb_adb_device(target_serial: Optional[str] = None) -> Tuple[bool, str]:  # type: ignore[misc]
+            return False, "usb_aoa_reset_unavailable"
+else:
+    def send_media_key(action: str) -> Tuple[bool, str]:  # type: ignore[misc]
+        return False, "macos_only"
+
+    class MacTrackpad:  # type: ignore[no-redef]
+        def handle_action(self, action: str, payload: Dict[str, Any]) -> Tuple[bool, str]:
+            return False, "trackpad_not_supported_on_linux"
+
+        def release_drag_if_held(self) -> None:
+            return None
+
     def find_aoa_devices() -> List[Dict[str, Any]]:  # type: ignore[misc]
         return []
 
@@ -429,22 +455,23 @@ def _ensure_lan_token(cfg: Dict[str, Any], local_cfg_path: Path) -> str:
 def _detect_lan_ips() -> List[str]:
     """Detect local private IPv4 addresses without transmitting network packets."""
     ips: List[str] = []
-    for iface in ("en1", "en0"):
-        try:
-            res = subprocess.run(
-                ["ipconfig", "getifaddr", iface],
-                capture_output=True,
-                text=True,
-                timeout=0.5,
-            )
-            cand = res.stdout.strip()
-            if cand:
-                ip_obj = ipaddress.ip_address(cand)
-                if ip_obj.version == 4 and ip_obj.is_private and not ip_obj.is_loopback and not ip_obj.is_link_local:
-                    if cand not in ips:
-                        ips.append(cand)
-        except Exception:
-            pass
+    if sys.platform == "darwin":
+        for iface in ("en1", "en0"):
+            try:
+                res = subprocess.run(
+                    ["ipconfig", "getifaddr", iface],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.5,
+                )
+                cand = res.stdout.strip()
+                if cand:
+                    ip_obj = ipaddress.ip_address(cand)
+                    if ip_obj.version == 4 and ip_obj.is_private and not ip_obj.is_loopback and not ip_obj.is_link_local:
+                        if cand not in ips:
+                            ips.append(cand)
+            except Exception:
+                pass
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -471,7 +498,29 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     return cfg
 
 
+def detect_host_info(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    """Identify connected host OS and display label ('MAC', 'KUBUNTU', or 'LINUX')."""
+    custom = ""
+    if cfg:
+        raw = str(cfg.get("host_label", "")).strip().upper()
+        if raw and re.match(r"^[A-Z0-9 ._-]{1,16}$", raw):
+            custom = raw
+    if sys.platform == "darwin":
+        return {"os": "macos", "label": custom or "MAC"}
+    if sys.platform.startswith("linux"):
+        os_rel = ""
+        try:
+            os_rel = Path("/etc/os-release").read_text(encoding="utf-8")
+        except Exception:
+            pass
+        de = os.environ.get("XDG_CURRENT_DESKTOP", "")
+        return {"os": "linux", "label": custom or detect_linux_host_label(os_rel, de)}
+    return {"os": sys.platform, "label": custom or "HOST"}
+
+
 def _load_coregraphics() -> Any:
+    if sys.platform != "darwin":
+        return None
     try:
         cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
         cg.CGMainDisplayID.restype = ctypes.c_uint32
@@ -927,7 +976,13 @@ class OrbisBridge:
             if not self._is_hard_blocked_on_lan(str(a))
         }
         self._lan_auth_failures: Dict[str, List[float]] = {}
-        self.telemetry = MacTelemetry(self.adb_bin, adb_env=self._adb_env())
+        self.is_linux = sys.platform.startswith("linux")
+        self.host_info = detect_host_info(cfg)
+        self.telemetry: Any = (
+            LinuxTelemetry(self.adb_bin, adb_env=self._adb_env())
+            if self.is_linux
+            else MacTelemetry(self.adb_bin, adb_env=self._adb_env())
+        )
         self.ddc_enabled = bool(cfg.get("ddc_enabled", True))
         self.ddc: Optional[DDCController] = (
             DDCController(cache_ttl_sec=float(cfg.get("ddc_cache_ttl_sec", 30.0)))
@@ -1406,7 +1461,13 @@ exit 0
         app_task = self.telemetry.read_active_app()
         media_task = self.telemetry.read_now_playing()
         awake_task = self.telemetry.read_mac_awake()
-        webcam_task = self.telemetry.is_process_running(webcam_proc)
+        linux_cam_switch = bool(self.cfg.get("linux_auto_switch_webcam", False))
+        check_webcam = (not self.is_linux) or linux_cam_switch
+        webcam_task = (
+            self.telemetry.is_process_running(webcam_proc)
+            if check_webcam
+            else asyncio.sleep(0, result=False)
+        )
 
         (cpu_pct, load_avg), ram, net, active_app, media, (awake, locked, disp_asleep), webcam_active = (
             await asyncio.gather(
@@ -1415,15 +1476,16 @@ exit 0
         )
 
         # Handle webcam handoff first; allow shared ADB when webcam_uses_adb=true (e.g. Iriun)
-        await self.sync_webcam_mode(webcam_active=webcam_active, awake=awake)
-        adb_allowed = (not webcam_active) or webcam_uses_adb
+        if check_webcam:
+            await self.sync_webcam_mode(webcam_active=webcam_active, awake=awake)
+        adb_allowed = (not webcam_active) or webcam_uses_adb or (not check_webcam)
         if adb_allowed:
             await self.ensure_adb_reverse(awake=awake, webcam_active=webcam_active)
             await self.sync_phone_screen(awake=awake, webcam_active=webcam_active)
 
-        # Failsafe: self-heal orphaned USB AOA or stuck ADB transport while webcam app is closed
+        # Failsafe: self-heal orphaned USB AOA or stuck ADB transport while webcam app is closed (macOS only)
         aoa_root_handoff = bool(self.cfg.get("webcam_aoa_root_handoff", False))
-        if not webcam_active and not webcam_uses_adb and not self._hud_serial:
+        if (not self.is_linux) and not webcam_active and not webcam_uses_adb and not self._hud_serial:
             now_m = time.monotonic()
             if aoa_root_handoff and now_m - self._last_orphan_aoa_check >= 15.0:
                 self._last_orphan_aoa_check = now_m
@@ -1476,6 +1538,7 @@ exit 0
         snap = {
             "type": "telemetry",
             "ts": int(time.time()),
+            "host": dict(self.host_info),
             "mac": {
                 "awake": awake,
                 "locked": locked,
@@ -1496,16 +1559,17 @@ exit 0
         self.latest_payload = snap
         return snap
 
-    @staticmethod
-    def _snapshot_for_role(snap: Dict[str, Any], role: str) -> Dict[str, Any]:
+    def _snapshot_for_role(self, snap: Dict[str, Any], role: str) -> Dict[str, Any]:
         if not snap:
             return {"status": "starting"}
         mac = snap.get("mac") or {}
+        host = dict(snap.get("host") or self.host_info)
         if role == "deck":
             return {
                 "type": "telemetry",
                 "ts": snap.get("ts"),
                 "role": "deck",
+                "host": host,
                 "mac": {
                     "awake": mac.get("awake"),
                     "cpu_pct": mac.get("cpu_pct"),
@@ -1521,6 +1585,7 @@ exit 0
             "type": "telemetry",
             "ts": snap.get("ts"),
             "role": "hud",
+            "host": host,
             "mac": dict(mac),
             "media": dict(snap.get("media") or {}),
             "hud_device": phone,
@@ -1616,6 +1681,8 @@ exit 0
                 return False, "unknown_deck_item"
             if "action" in item:
                 return await self.execute_action(item["action"], tier=tier)
+            if self.is_linux:
+                return await execute_linux_action(action, run_cmd, deck_item=item)
             if "app" in item:
                 rc, _, err = await run_cmd("open", "-a", item["app"], timeout=2.5)
                 return rc == 0, err.strip() or item["label"]
@@ -1632,6 +1699,9 @@ exit 0
                 return False, "action_not_allowed_on_lan"
         elif action not in self.allowed_actions:
             return False, "action_not_allowed"
+
+        if self.is_linux and not action.startswith("monitor_"):
+            return await execute_linux_action(action, run_cmd)
 
         if action in ("media_play_pause", "media_next", "media_prev"):
             if self.telemetry._nowplaying_cli:
@@ -2124,11 +2194,13 @@ exit 0
                 "type": "hello",
                 "tier": tier,
                 "role": role,
+                "host": dict(self.host_info),
                 "theme": self.theme_config,
                 "capabilities": {
                     "monitor_ddc": tier == "wired" and role == "hud",
                     "deck_actions": True,
-                    "trackpad": bool(self.cfg.get("trackpad_enabled", True))
+                    "trackpad": (not self.is_linux)
+                    and bool(self.cfg.get("trackpad_enabled", True))
                     and role == "deck",
                 },
             }

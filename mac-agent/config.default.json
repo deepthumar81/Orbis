@@ -1,6 +1,7 @@
 {
   "host": "127.0.0.1",
   "port": 8765,
+  "host_label": "",
   "lan_enabled": false,
   "lan_host": "0.0.0.0",
   "lan_port": 8766,

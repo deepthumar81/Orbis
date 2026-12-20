@@ -354,6 +354,65 @@ body.mode-deck .hud-alert-pill {
   color: var(--fg);
 }
 
+.clock-date-row {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.clock-date-row .clock-date {
+  margin-top: 0;
+  white-space: nowrap;
+}
+
+.host-os-pill {
+  margin-left: 12px;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  line-height: 1.1;
+  white-space: nowrap;
+  border: 1px solid rgba(229, 166, 87, 0.45);
+  background: rgba(229, 166, 87, 0.10);
+  color: var(--accent);
+}
+
+.host-os-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 6px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.host-os-pill[data-os="linux"] {
+  border-color: rgba(79, 195, 247, 0.55);
+  background: rgba(79, 195, 247, 0.12);
+  color: #7cd8ff;
+}
+
+.host-os-pill[data-os="linux"] .host-os-dot {
+  background: #4fc3f7;
+}
+
+body.night-mode .host-os-pill {
+  border-color: rgba(204, 40, 40, 0.50);
+  background: rgba(204, 40, 40, 0.10);
+  color: #cc2828;
+}
+
+body.night-mode .host-os-pill .host-os-dot {
+  background: #cc2828;
+}
+
 .telemetry-panel,
 .telemetry-card {
   width: 100%;

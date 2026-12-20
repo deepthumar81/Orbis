@@ -176,3 +176,18 @@ Running `acc -t` hung indefinitely inside `release-lock.sh` at `flock 0`.
 - **Root cause (Screen Turning Off After 10m):** `MainActivity.java` P3b dark-room auto-sleep triggered whenever `rawLux < 0.5` for 10 min—even in broad daylight or during the evening clock (`20:00–24:00`) because the mounted sensor reported `0.00 lux`. Once asleep, `onPause()` unregistered the light sensor, keeping the screen off.
 - **Fix:** Preserved `wsDisconnectedAt` across failed reconnect retries (and auto-returned to Page 0 on fallback), added `dark_sleep_enabled` (default `false`, strictly gated to `isWithinNightWindow()` when opted in), treated uninitialized `-1` lux as dark inside the night window for Red Night Mode, and restored mapped brightness whenever waking from sleep.
 - **Live verification (Moto G31):** Confirmed `duo_telemetry` (`0.30` brightness) → simulated Mac off (`launchctl bootout` + `adb reverse --remove`) → automatic switch to `duo_perimeter` + Monday-first Calendar after >10s with `mScreenState=ON` & `KEEP_SCREEN_ON` → automatic recovery back to live `duo_telemetry` when `Orbis.app` restarted.
+
+---
+
+## Phase 6 — Kubuntu Linux Support & `● MAC` / `● KUBUNTU` Host Indicator (v0.9.0)
+
+### 1. Cross-Platform Linux Backend (Zero Forked Codebase)
+- **`mac-agent/ddc_controller.py`:** Added `_LinuxDDC` wrapping standard `ddcutil` with cached `--bus N` detection (never blindly probes raw motherboard/SMBus `/dev/i2c-*` buses). Preserves the exact same `DDCController` VCP allowlist, bounds checks, and 500 ms / 2s / 3s EEPROM write cooldowns as macOS IOKit.
+- **`mac-agent/linux_telemetry.py`:** Direct `/proc/stat`, `/proc/meminfo`, and `/proc/net/dev` readers (zero subprocess overhead), plus `playerctl` (MPRIS), `xdotool`, KDE `org.freedesktop.ScreenSaver` D-Bus / `loginctl` `LockedHint`, and X11 `xset q` DPMS detection.
+- **`mac-agent/linux_actions.py`:** PipeWire `wpctl` (`pactl` fallback) volume/mute, `playerctl` media controls, `kscreen-doctor --dpms off` (`xset` fallback) display sleep, `spectacle`, KDE Overview, and `xdg-open`.
+- **`mac-agent/orbis_bridge.py`:** Guarded macOS-only imports (`mac_hid`, `usb_aoa_reset`, `CoreGraphics`) and added `detect_host_info()` emitting `"host": {"os": "macos"|"linux", "label": "MAC"|"KUBUNTU"|"LINUX"}` (with optional `host_label` override in `config.local.json`) across `hello` and `telemetry`.
+
+### 2. Host Indicator (`● MAC` / `● KUBUNTU`) & Kubuntu Service Scripts
+- **UI (`ui/index.html`, `ui/style.css`, `ui/app.js`):** Added compact **`● MAC`** (amber) / **`● KUBUNTU`** (cyan) pill **strictly on Studio Telemetry** (`face-duo-telemetry`), keeping pure clock faces uncluttered. Dynamically updates the Monitor DDC/CI page title (`MONITOR DDC/CI · MAC` ↔ `KUBUNTU`) and sleep button label/confirm text; turns monochrome red in Night Mode and hides cleanly offline. Rebuilt `Orbis.apk` **v0.4.3** (`versionCode="9"`).
+- **Installer/Uninstaller:** Added `scripts/linux/install-kubuntu.sh` (installs `android-tools-adb`, `ddcutil`, `i2c-tools`, `playerctl`, sets up `i2c-dev` + `45-orbis-i2c.rules`, enables `orbis-bridge.service` user unit) and `scripts/linux/uninstall-kubuntu.sh`.
+- **Verification:** `19/19` unit tests passed (`tests/test_linux_support.py` + all existing suites), `py_compile`, `bash -n`, ES2018 check clean. Visually verified live `● MAC` pill on `duo_telemetry` and clean uncluttered `duo_perimeter` on Moto G31.

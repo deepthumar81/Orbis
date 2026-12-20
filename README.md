@@ -107,6 +107,16 @@ Works on **Android 8.0+ (API 26–34)** — both rooted and non-rooted phones �
 ./scripts/uninstall.sh
 ```
 
+### Run on Kubuntu / Ubuntu Linux (Phase 1: Wired HUD + DDC/CI Monitor Control)
+```bash
+git clone https://github.com/deepthumar81/Orbis.git && cd Orbis
+./scripts/linux/install-kubuntu.sh
+
+# Clean removal at any time
+./scripts/linux/uninstall-kubuntu.sh
+```
+Installs standard apt packages (`android-tools-adb`, `ddcutil`, `i2c-tools`, `playerctl`), configures non-root I2C access (`i2c-dev` + `i2c` group), and starts a lightweight `systemd --user` service (`orbis-bridge.service`). Switching your monitor KVM hub between Mac and Kubuntu flips the Studio Telemetry badge cleanly between **`● MAC`** and **`● KUBUNTU`**.
+
 ### Optional: Universal Now Playing Support
 Orbis detects already-running **Spotify** and **Apple Music** out of the box with zero extra installs. For browser/YouTube media support, optionally install `nowplaying-cli` (`brew install nowplaying-cli`) and Orbis will use it automatically.
 

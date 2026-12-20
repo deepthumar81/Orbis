@@ -43,7 +43,7 @@
                 <div class="duo-widget duo-w-telemetry hidden">
                   <div class="telemetry-card">
                     <div class="telemetry-head">
-                      <span class="deck-title">MAC TELEMETRY</span>
+                      <span class="deck-title js-host-telem-title">MAC TELEMETRY</span>
                       <span class="deck-meta js-stat-app">--</span>
                     </div>
                     <div class="metric-row">
@@ -94,7 +94,13 @@
                     <span class="clock-hm js-clock-hm">--:--</span>
                     <span class="clock-ampm js-clock-ampm">--</span>
                   </div>
-                  <div class="clock-date js-clock-date">--- · --- -- · ----</div>
+                  <div class="clock-date-row">
+                    <div class="clock-date js-clock-date">--- · --- -- · ----</div>
+                    <span id="host-os-pill" class="host-os-pill hidden" data-os="macos" aria-label="Connected Host OS">
+                      <span class="host-os-dot" aria-hidden="true"></span>
+                      <span class="js-host-label">MAC</span>
+                    </span>
+                  </div>
                 </header>
                 <section class="telemetry-panel" aria-label="Mac System Telemetry">
                   <div class="metric-row">
@@ -202,7 +208,7 @@
                 <div class="duo-widget duo-w-telemetry hidden">
                   <div class="telemetry-card">
                     <div class="telemetry-head">
-                      <span class="deck-title">MAC TELEMETRY</span>
+                      <span class="deck-title js-host-telem-title">MAC TELEMETRY</span>
                       <span class="deck-meta js-stat-app">--</span>
                     </div>
                     <div class="metric-row">
@@ -254,7 +260,7 @@
       <section class="page page-monitor" data-page-key="monitor" data-page-title="MONITOR">
         <div id="monitor-controls" class="panel-col">
           <div class="deck-head">
-            <span class="deck-title">MONITOR DDC/CI · TIER 1 WIRED</span>
+            <span id="mon-host-title" class="deck-title">MONITOR DDC/CI · MAC</span>
             <span id="mon-readout" class="deck-meta">SCANNING...</span>
           </div>
 
@@ -281,7 +287,7 @@
 
           <div class="split-ack-row">
             <button class="ctrl-btn ctrl-warn" data-action="monitor_standby" data-confirm="CONFIRM STANDBY?" type="button">MONITOR STANDBY</button>
-            <button class="ctrl-btn ctrl-warn" data-action="sleep_display" data-confirm="SLEEP MAC?" type="button">MAC SLEEP</button>
+            <button id="btn-host-sleep" class="ctrl-btn ctrl-warn" data-action="sleep_display" data-confirm="SLEEP MAC?" type="button">MAC SLEEP</button>
             <span id="mon-ack" class="ack-pill">READY</span>
           </div>
         </div>

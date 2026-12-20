@@ -77,6 +77,7 @@
   let wsDisconnectedAt = Date.now();
   let offlineFallbackActive = false;
   let macAwakeFlag = true;
+  let currentHost = { os: "macos", label: "MAC" };
   let lastHudFault = "";
   let latestHudPhone = null;
 
@@ -624,8 +625,41 @@
     }
   }
 
+  function applyHostInfo(host) {
+    if (host && typeof host === "object") {
+      const osVal = String(host.os || "macos").toLowerCase();
+      const labelVal = String(host.label || (osVal === "linux" ? "KUBUNTU" : "MAC")).toUpperCase();
+      currentHost = { os: osVal, label: labelVal };
+    }
+    const pill = document.getElementById("host-os-pill");
+    if (pill) {
+      pill.setAttribute("data-os", currentHost.os === "linux" ? "linux" : "macos");
+      const labelEl = pill.querySelector(".js-host-label");
+      if (labelEl && labelEl.textContent !== currentHost.label) {
+        labelEl.textContent = currentHost.label;
+      }
+      pill.classList.toggle("hidden", !wsConnected);
+    }
+    const monTitle = document.getElementById("mon-host-title");
+    if (monTitle) {
+      monTitle.textContent = `MONITOR DDC/CI · ${currentHost.label}`;
+    }
+    const sleepBtn = document.getElementById("btn-host-sleep");
+    if (sleepBtn) {
+      sleepBtn.dataset.confirm = `SLEEP ${currentHost.label}?`;
+      sleepBtn.dataset.baseLabel = `${currentHost.label} SLEEP`;
+      if (!sleepBtn.classList.contains("armed")) {
+        sleepBtn.textContent = `${currentHost.label} SLEEP`;
+      }
+    }
+    setAllText(".js-host-telem-title", `${currentHost.label} TELEMETRY`);
+  }
+
   function applyTelemetry(data) {
     if (!data || data.type !== "telemetry") return;
+    if (data.host) {
+      applyHostInfo(data.host);
+    }
 
     const mac = data.mac || {};
     const ram = mac.ram || {};
@@ -787,13 +821,13 @@
       scheduleHudReturn();
       if (confirmLabel && !btn.classList.contains("armed")) {
         btn.classList.add("armed");
-        btn.textContent = confirmLabel;
+        btn.textContent = btn.dataset.confirm || confirmLabel;
         const ackEl = document.getElementById("mon-ack");
         if (ackEl) ackEl.textContent = "TAP AGAIN TO CONFIRM";
         if (confirmTimer) clearTimeout(confirmTimer);
         confirmTimer = setTimeout(() => {
           btn.classList.remove("armed");
-          btn.textContent = baseLabel;
+          btn.textContent = btn.dataset.baseLabel || baseLabel;
           if (ackEl && ackEl.textContent === "TAP AGAIN TO CONFIRM") {
             ackEl.textContent = "READY";
           }
@@ -808,7 +842,7 @@
       }
       if (confirmLabel) {
         btn.classList.remove("armed");
-        btn.textContent = baseLabel;
+        btn.textContent = btn.dataset.baseLabel || baseLabel;
       }
       btn.classList.add("flash");
       setTimeout(() => btn.classList.remove("flash"), 180);
@@ -1016,6 +1050,9 @@
     clientTier = msg.tier || "wired";
     canControlMonitor = Boolean(msg.capabilities && msg.capabilities.monitor_ddc);
     canTrackpad = Boolean(msg.capabilities && msg.capabilities.trackpad);
+    if (msg.host) {
+      applyHostInfo(msg.host);
+    }
     if (msg.theme) {
       applyTheme(msg.theme);
     }
@@ -1062,6 +1099,7 @@
     }
     const tag = document.getElementById("hud-standalone-tag");
     if (tag) tag.classList.add("hidden");
+    applyHostInfo(currentHost);
     setWsStatus(clientTier === "lan" ? "WIFI LIVE" : "USB LIVE", true);
     refreshHudFaultAlert();
   }
@@ -1074,7 +1112,9 @@
       wsDisconnectedAt = Date.now();
     }
     notifyNativeHostOnline();
-    setWsStatus("MAC OFFLINE", false);
+    setWsStatus("HOST OFFLINE", false);
+    const osPill = document.getElementById("host-os-pill");
+    if (osPill) osPill.classList.add("hidden");
     refreshHudFaultAlert();
     checkOfflineTelemetryFallback();
     if (isDeckMode && !offlineSleepTimer) {
