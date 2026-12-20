@@ -220,11 +220,29 @@ class _IOKitDDC:
 
 
 def parse_ddcutil_detect_bus(output: str) -> Optional[int]:
-    """Extract the first valid external display I2C bus number from `ddcutil detect --brief`."""
+    """Extract the first valid external display I2C bus from `ddcutil detect --brief`.
+
+    Ignores `Invalid display` blocks (such as built-in laptop eDP panels) even
+    when they appear before a valid `Display <N>` block.
+    """
     if not output:
         return None
-    m = re.search(r"I2C bus:\s*/dev/i2c-(\d+)", output)
-    return int(m.group(1)) if m else None
+    in_valid_display = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.match(r"^Display\s+\d+", stripped, re.IGNORECASE):
+            in_valid_display = True
+            continue
+        if re.match(r"^Invalid\s+display", stripped, re.IGNORECASE):
+            in_valid_display = False
+            continue
+        if in_valid_display:
+            m = re.search(r"I2C bus:\s*/dev/i2c-(\d+)", stripped, re.IGNORECASE)
+            if m:
+                return int(m.group(1))
+    return None
 
 
 def parse_ddcutil_brief_vcp(output: str, code: int) -> Optional[Tuple[int, int]]:

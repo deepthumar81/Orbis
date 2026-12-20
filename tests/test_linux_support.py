@@ -53,7 +53,17 @@ class TestLinuxSupport(unittest.IsolatedAsyncioTestCase):
             "   Monitor: ACR:XV275K P5\n"
         )
         self.assertEqual(ddc_mod.parse_ddcutil_detect_bus(detect_out), 5)
-        self.assertIsNone(ddc_mod.parse_ddcutil_detect_bus("Invalid display\n"))
+        detect_invalid_first = (
+            "Invalid display\n"
+            "   I2C bus:  /dev/i2c-11\n"
+            "   DRM connector: card1-eDP-1\n"
+            "\n"
+            "Display 1\n"
+            "   I2C bus:  /dev/i2c-3\n"
+            "   DRM connector: card1-HDMI-A-1\n"
+        )
+        self.assertEqual(ddc_mod.parse_ddcutil_detect_bus(detect_invalid_first), 3)
+        self.assertIsNone(ddc_mod.parse_ddcutil_detect_bus("Invalid display\n   I2C bus: /dev/i2c-11\n"))
 
         self.assertEqual(
             ddc_mod.parse_ddcutil_brief_vcp("VCP 10 C 42 100\n", 0x10), (42, 100)
@@ -136,6 +146,16 @@ class TestLinuxSupport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta["artist"], "M83")
         self.assertEqual(meta["source"], "spotify")
 
+        qmeta = lt.parse_qdbus_mpris_metadata(
+            "mpris:trackid: /org/1\nxesam:title: Lo-Fi Focus\nxesam:artist: Chillhop\n",
+            status="Playing",
+            service="org.mpris.MediaPlayer2.chromium.instance2",
+        )
+        self.assertEqual(qmeta["state"], "playing")
+        self.assertEqual(qmeta["title"], "Lo-Fi Focus")
+        self.assertEqual(qmeta["artist"], "Chillhop")
+        self.assertEqual(qmeta["source"], "chromium")
+
         self.assertEqual(lt.detect_linux_host_label('ID=ubuntu\nPRETTY_NAME="Ubuntu 24.04"', "KDE"), "KUBUNTU")
         self.assertEqual(lt.detect_linux_host_label('PRETTY_NAME="Kubuntu 24.04.1 LTS"', ""), "KUBUNTU")
         self.assertEqual(lt.detect_linux_host_label('ID=fedora\nPRETTY_NAME="Fedora 41"', "GNOME"), "LINUX")
@@ -175,6 +195,29 @@ class TestLinuxSupport(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok_dpms)
         self.assertEqual(d_dpms, "xset")
         self.assertEqual(calls[-1], ("/usr/bin/xset", "dpms", "force", "off"))
+
+        # qdbus6 MPRIS fallback when playerctl is missing
+        async def fake_qdbus_run(*args: str, timeout: float = 2.0):
+            calls.append(args)
+            if args == ("/usr/bin/qdbus6",):
+                return 0, "org.freedesktop.DBus\norg.mpris.MediaPlayer2.chromium.instance2\n", ""
+            return 0, "", ""
+
+        def which_qdbus(name: str):
+            return "/usr/bin/qdbus6" if name == "qdbus6" else None
+
+        ok_q, d_q = await la.execute_linux_action("media_play_pause", fake_qdbus_run, which_fn=which_qdbus)
+        self.assertTrue(ok_q)
+        self.assertEqual(d_q, "chromium.instance2")
+        self.assertEqual(
+            calls[-1],
+            (
+                "/usr/bin/qdbus6",
+                "org.mpris.MediaPlayer2.chromium.instance2",
+                "/org/mpris/MediaPlayer2",
+                "org.mpris.MediaPlayer2.Player.PlayPause",
+            ),
+        )
 
     def test_host_info_in_snapshot_and_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:

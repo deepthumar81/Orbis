@@ -66,6 +66,35 @@ async def execute_linux_action(
             }
             rc, _, err = await run_cmd_fn(playerctl, p_map[action], timeout=1.5)
             return rc == 0, err.strip() or "ok"
+
+        qdbus = which_fn("qdbus6") or which_fn("qdbus")
+        if qdbus:
+            m_map = {
+                "media_play_pause": "PlayPause",
+                "media_next": "Next",
+                "media_prev": "Previous",
+            }
+            rc_ls, out_ls, _ = await run_cmd_fn(qdbus, timeout=1.0)
+            services = (
+                [
+                    ln.strip()
+                    for ln in out_ls.splitlines()
+                    if ln.strip().startswith("org.mpris.MediaPlayer2.")
+                ]
+                if rc_ls == 0 and out_ls
+                else []
+            )
+            if services:
+                rc, _, err = await run_cmd_fn(
+                    qdbus,
+                    services[0],
+                    "/org/mpris/MediaPlayer2",
+                    f"org.mpris.MediaPlayer2.Player.{m_map[action]}",
+                    timeout=1.5,
+                )
+                return rc == 0, err.strip() or services[0].replace("org.mpris.MediaPlayer2.", "")
+            return False, "no_active_mpris_player"
+
         return False, "playerctl_not_installed"
 
     if action in ("volume_up", "volume_down", "volume_mute"):

@@ -115,6 +115,36 @@ def parse_playerctl_metadata(text: str) -> Dict[str, Any]:
     }
 
 
+def parse_qdbus_mpris_metadata(text: str, status: str = "", service: str = "") -> Dict[str, Any]:
+    """Parse `qdbus6 <svc> /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player.Metadata`."""
+    empty = {"title": "", "artist": "", "state": "stopped", "source": ""}
+    if not text:
+        return empty
+    title = ""
+    artist = ""
+    for line in text.splitlines():
+        if line.startswith("xesam:title:"):
+            title = line.split(":", 2)[2].strip() if line.count(":") >= 2 else ""
+        elif line.startswith("xesam:artist:"):
+            artist = line.split(":", 2)[2].strip() if line.count(":") >= 2 else ""
+    if not title:
+        return empty
+    state_low = (status or "").strip().lower()
+    if state_low == "playing":
+        state = "playing"
+    elif state_low == "paused":
+        state = "paused"
+    else:
+        state = "stopped"
+    src = service.replace("org.mpris.MediaPlayer2.", "").split(".", 1)[0] if service else "Linux"
+    return {
+        "title": title,
+        "artist": artist,
+        "state": state,
+        "source": src or "Linux",
+    }
+
+
 def detect_linux_host_label(os_release_text: str = "", desktop_env: str = "") -> str:
     """Return 'KUBUNTU' for Kubuntu/Ubuntu+KDE hosts, else 'LINUX'."""
     rel = (os_release_text or "").lower()
@@ -294,18 +324,54 @@ class LinuxTelemetry:
 
     async def read_now_playing(self) -> Dict[str, Any]:
         empty = {"title": "", "artist": "", "state": "stopped", "source": ""}
-        if not self._playerctl:
-            return empty
-        rc, out, _ = await _default_run_cmd(
-            self._playerctl,
-            "metadata",
-            "--format",
-            "{{status}}||{{title}}||{{artist}}||{{playerName}}",
-            timeout=1.0,
-        )
-        if rc != 0:
-            return empty
-        return parse_playerctl_metadata(out)
+        if self._playerctl:
+            rc, out, _ = await _default_run_cmd(
+                self._playerctl,
+                "metadata",
+                "--format",
+                "{{status}}||{{title}}||{{artist}}||{{playerName}}",
+                timeout=1.0,
+            )
+            if rc != 0:
+                return empty
+            return parse_playerctl_metadata(out)
+
+        if self._qdbus:
+            rc_ls, out_ls, _ = await _default_run_cmd(self._qdbus, timeout=1.0)
+            if rc_ls != 0 or not out_ls:
+                return empty
+            services = [
+                ln.strip()
+                for ln in out_ls.splitlines()
+                if ln.strip().startswith("org.mpris.MediaPlayer2.")
+            ]
+            fallback = empty
+            for svc in services[:4]:
+                rc_st, out_st, _ = await _default_run_cmd(
+                    self._qdbus,
+                    svc,
+                    "/org/mpris/MediaPlayer2",
+                    "org.mpris.MediaPlayer2.Player.PlaybackStatus",
+                    timeout=0.8,
+                )
+                status = out_st.strip() if rc_st == 0 else ""
+                rc_md, out_md, _ = await _default_run_cmd(
+                    self._qdbus,
+                    svc,
+                    "/org/mpris/MediaPlayer2",
+                    "org.mpris.MediaPlayer2.Player.Metadata",
+                    timeout=0.8,
+                )
+                if rc_md != 0:
+                    continue
+                parsed = parse_qdbus_mpris_metadata(out_md, status=status, service=svc)
+                if parsed["state"] == "playing":
+                    return parsed
+                if parsed["title"] and not fallback["title"]:
+                    fallback = parsed
+            return fallback
+
+        return empty
 
     async def is_process_running(self, proc_name: str) -> bool:
         if not proc_name:
