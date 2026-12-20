@@ -95,8 +95,11 @@ DEFAULT_THEME_CONFIG: Dict[str, Any] = {
     "active_start": "08:00",
     "active_end": "24:00",
     "power_guard_pct": 35,
+    "dark_sleep_enabled": False,
     "dark_sleep_lux": 0.5,
     "dark_sleep_min": 10,
+    "day_min_brightness": 0.24,
+    "night_min_brightness": 0.12,
     "proximity_wake": True,
 }
 VALID_CLOCK_FACES = frozenset(
@@ -282,6 +285,10 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
         return False, "invalid_power_guard_pct"
     power_guard_pct = max(15, min(80, power_guard_pct))
 
+    raw_dark_sleep_enabled = merged.get("dark_sleep_enabled", False)
+    if not isinstance(raw_dark_sleep_enabled, bool):
+        return False, "invalid_dark_sleep_enabled"
+
     raw_dark_lux = merged.get("dark_sleep_lux", 0.5)
     if isinstance(raw_dark_lux, bool):
         return False, "invalid_dark_sleep_lux"
@@ -302,6 +309,29 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
         return False, "invalid_dark_sleep_min"
     dark_sleep_min = max(1, min(120, dark_sleep_min))
 
+    raw_day_brt = merged.get("day_min_brightness", 0.24)
+    if isinstance(raw_day_brt, bool):
+        return False, "invalid_day_min_brightness"
+    try:
+        day_min_brightness = float(raw_day_brt)
+    except (TypeError, ValueError):
+        return False, "invalid_day_min_brightness"
+    if not math.isfinite(day_min_brightness):
+        return False, "invalid_day_min_brightness"
+    day_min_brightness = round(max(0.10, min(0.42, day_min_brightness)), 2)
+
+    raw_night_brt = merged.get("night_min_brightness", 0.12)
+    if isinstance(raw_night_brt, bool):
+        return False, "invalid_night_min_brightness"
+    try:
+        night_min_brightness = float(raw_night_brt)
+    except (TypeError, ValueError):
+        return False, "invalid_night_min_brightness"
+    if not math.isfinite(night_min_brightness):
+        return False, "invalid_night_min_brightness"
+    night_min_brightness = round(max(0.05, min(0.30, night_min_brightness)), 2)
+    night_min_brightness = min(night_min_brightness, day_min_brightness)
+
     raw_prox = merged.get("proximity_wake", True)
     if not isinstance(raw_prox, bool):
         return False, "invalid_proximity_wake"
@@ -321,8 +351,11 @@ def validate_theme_config(raw: Any) -> Tuple[bool, Any]:
         "active_start": active_start,
         "active_end": active_end,
         "power_guard_pct": power_guard_pct,
+        "dark_sleep_enabled": raw_dark_sleep_enabled,
         "dark_sleep_lux": dark_sleep_lux,
         "dark_sleep_min": dark_sleep_min,
+        "day_min_brightness": day_min_brightness,
+        "night_min_brightness": night_min_brightness,
         "proximity_wake": raw_prox,
     }
 

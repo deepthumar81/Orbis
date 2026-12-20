@@ -23,3 +23,8 @@ assets/private/
 android-app/build/
 android-app/dist/
 android-app/.keystore/
+
+# macOS launcher build outputs
+mac-agent/launcher/Orbis
+mac-agent/launcher/*.o
+*.app/

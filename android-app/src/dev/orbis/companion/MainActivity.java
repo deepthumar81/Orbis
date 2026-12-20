@@ -59,7 +59,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     private static final String PREF_SAVED_URL = "saved_url";
     private static final String PREF_LOCAL_THEME = "local_theme_json";
 
-    private static final float FALLBACK_BRIGHTNESS = 0.20f;
+    private static final float FALLBACK_BRIGHTNESS = 0.26f;
     private static final long RETRY_DELAY_MS = 3000L;
     private static final long WAITING_SLEEP_TIMEOUT_MS = 20000L;
     private static final long TICK_MS = 1000L;
@@ -94,8 +94,14 @@ public class MainActivity extends Activity implements SensorEventListener {
     private String policyActiveStart = "08:00";
     private String policyActiveEnd = "24:00";
     private int policyPowerGuardPct = 35;
+    private boolean policyDarkSleepEnabled = false;
     private float policyDarkSleepLux = 0.5f;
     private int policyDarkSleepMin = 10;
+    private String policyNightStart = "20:00";
+    private String policyNightEnd = "07:00";
+    private float policyDayMinBrightness = 0.24f;
+    private float policyNightMinBrightness = 0.12f;
+    private String policyBurninMesh = "chessboard";
     private boolean policyProximityWake = true;
 
     // Runtime state machine tracking
@@ -235,8 +241,14 @@ public class MainActivity extends Activity implements SensorEventListener {
         policyActiveStart = prefs.getString("policy_active_start", "08:00");
         policyActiveEnd = prefs.getString("policy_active_end", "24:00");
         policyPowerGuardPct = prefs.getInt("policy_power_guard_pct", 35);
+        policyDarkSleepEnabled = prefs.getBoolean("policy_dark_sleep_enabled", false);
         policyDarkSleepLux = prefs.getFloat("policy_dark_sleep_lux", 0.5f);
         policyDarkSleepMin = prefs.getInt("policy_dark_sleep_min", 10);
+        policyNightStart = prefs.getString("policy_night_start", "20:00");
+        policyNightEnd = prefs.getString("policy_night_end", "07:00");
+        policyDayMinBrightness = prefs.getFloat("policy_day_min_brightness", 0.24f);
+        policyNightMinBrightness = prefs.getFloat("policy_night_min_brightness", 0.12f);
+        policyBurninMesh = prefs.getString("policy_burnin_mesh", "chessboard");
         policyProximityWake = prefs.getBoolean("policy_proximity_wake", true);
     }
 
@@ -264,11 +276,45 @@ public class MainActivity extends Activity implements SensorEventListener {
             if (obj.has("power_guard_pct")) {
                 policyPowerGuardPct = Math.max(15, Math.min(80, obj.optInt("power_guard_pct", 35)));
             }
+            if (obj.has("dark_sleep_enabled")) {
+                policyDarkSleepEnabled = obj.optBoolean("dark_sleep_enabled", false);
+            }
             if (obj.has("dark_sleep_lux")) {
                 policyDarkSleepLux = (float) Math.max(0.5, Math.min(20.0, obj.optDouble("dark_sleep_lux", 0.5)));
             }
             if (obj.has("dark_sleep_min")) {
                 policyDarkSleepMin = Math.max(1, Math.min(120, obj.optInt("dark_sleep_min", 10)));
+            }
+            if (obj.has("night_start")) {
+                String ns = obj.optString("night_start", "20:00").trim();
+                if (ns.matches("^([01]\\d|2[0-3]):[0-5]\\d$")) {
+                    policyNightStart = ns;
+                }
+            }
+            if (obj.has("night_end")) {
+                String ne = obj.optString("night_end", "07:00").trim();
+                if (ne.matches("^([01]\\d|2[0-3]):[0-5]\\d$")) {
+                    policyNightEnd = ne;
+                }
+            }
+            if (obj.has("day_min_brightness")) {
+                double val = obj.optDouble("day_min_brightness", 0.24);
+                if (Double.isFinite(val)) {
+                    policyDayMinBrightness = (float) Math.max(0.10, Math.min(0.42, val));
+                }
+            }
+            if (obj.has("night_min_brightness")) {
+                double val = obj.optDouble("night_min_brightness", 0.12);
+                if (Double.isFinite(val)) {
+                    policyNightMinBrightness = (float) Math.max(0.05, Math.min(0.30, val));
+                }
+            }
+            policyNightMinBrightness = Math.min(policyNightMinBrightness, policyDayMinBrightness);
+            if (obj.has("burnin_mesh")) {
+                String mesh = obj.optString("burnin_mesh", "chessboard").trim();
+                if ("chessboard".equals(mesh) || "subtle".equals(mesh) || "off".equals(mesh)) {
+                    policyBurninMesh = mesh;
+                }
             }
             if (obj.has("proximity_wake")) {
                 policyProximityWake = obj.optBoolean("proximity_wake", true);
@@ -280,8 +326,14 @@ public class MainActivity extends Activity implements SensorEventListener {
                     .putString("policy_active_start", policyActiveStart)
                     .putString("policy_active_end", policyActiveEnd)
                     .putInt("policy_power_guard_pct", policyPowerGuardPct)
+                    .putBoolean("policy_dark_sleep_enabled", policyDarkSleepEnabled)
                     .putFloat("policy_dark_sleep_lux", policyDarkSleepLux)
                     .putInt("policy_dark_sleep_min", policyDarkSleepMin)
+                    .putString("policy_night_start", policyNightStart)
+                    .putString("policy_night_end", policyNightEnd)
+                    .putFloat("policy_day_min_brightness", policyDayMinBrightness)
+                    .putFloat("policy_night_min_brightness", policyNightMinBrightness)
+                    .putString("policy_burnin_mesh", policyBurninMesh)
                     .putBoolean("policy_proximity_wake", policyProximityWake)
                     .apply();
 
@@ -289,6 +341,9 @@ public class MainActivity extends Activity implements SensorEventListener {
                 MorningWakeReceiver.scheduleNextMorningWake(this, policyStandalone, policyActiveStart);
                 updateProximityRegistration();
                 evaluatePowerState();
+                if (autoBrightnessEnabled && lastKeepScreenOn && !inPowerGuardSleep) {
+                    applyWindowBrightness(mapLuxToBrightness(smoothedLux >= 0f ? smoothedLux : 0f));
+                }
             }
         } catch (Exception ignored) {
         }
@@ -461,41 +516,66 @@ public class MainActivity extends Activity implements SensorEventListener {
         }
     }
 
+    private boolean isWithinNightWindow() {
+        int startMin = parseHhMm(policyNightStart, 20 * 60);
+        int endMin = parseHhMm(policyNightEnd, 7 * 60);
+        Calendar cal = Calendar.getInstance();
+        int nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE);
+        if (startMin == endMin) {
+            return true;
+        }
+        if (startMin < endMin) {
+            return nowMin >= startMin && nowMin < endMin;
+        }
+        return nowMin >= startMin || nowMin < endMin;
+    }
+
     private float mapLuxToBrightness(float lux) {
         float l = Math.max(0f, lux);
+        boolean nightNow = isHudMode && isWithinNightWindow();
+        float floor = isHudMode
+                ? (nightNow ? policyNightMinBrightness : policyDayMinBrightness)
+                : minBrightnessCap;
+        float cap = maxBrightnessCap;
+        float midLow = Math.max(floor, 0.32f);
+        float midHigh = Math.max(midLow, 0.38f);
         float target;
         if (l <= 2f) {
-            target = minBrightnessCap;
+            target = floor;
         } else if (l <= 20f) {
             float t = (l - 2f) / 18f;
-            target = minBrightnessCap + t * (0.28f - minBrightnessCap);
+            target = floor + t * (midLow - floor);
         } else if (l <= 100f) {
             float t = (l - 20f) / 80f;
-            target = 0.28f + t * (0.36f - 0.28f);
+            target = midLow + t * (midHigh - midLow);
         } else {
             float t = Math.min(1f, (l - 100f) / 250f);
-            target = 0.36f + t * (maxBrightnessCap - 0.36f);
+            target = midHigh + t * (cap - midHigh);
         }
-        return Math.max(minBrightnessCap, Math.min(maxBrightnessCap, target));
+        // Compensate for 2x2 alternating Chessboard 50% duty-cycle dimming
+        if (isHudMode && "chessboard".equals(policyBurninMesh)) {
+            target += nightNow ? 0.03f : 0.06f;
+        }
+        return Math.max(floor, Math.min(cap, target));
     }
 
     private void convergeLightAndBrightness() {
-        if (rawLux < 0f) {
-            return;
-        }
-        if (smoothedLux < 0f) {
-            smoothedLux = rawLux;
-        } else {
-            float delta = rawLux - smoothedLux;
-            if (Math.abs(delta) <= 0.15f) {
+        if (rawLux >= 0f) {
+            if (smoothedLux < 0f) {
                 smoothedLux = rawLux;
             } else {
-                // Time-based convergence fixes ON_CHANGE light sensors getting stuck after 1 event
-                smoothedLux += delta * 0.35f;
+                float delta = rawLux - smoothedLux;
+                if (Math.abs(delta) <= 0.15f) {
+                    smoothedLux = rawLux;
+                } else {
+                    // Time-based convergence fixes ON_CHANGE light sensors getting stuck after 1 event
+                    smoothedLux += delta * 0.35f;
+                }
             }
         }
         if (autoBrightnessEnabled && !waitingForBridge && !inPowerGuardSleep && lastKeepScreenOn) {
-            float target = mapLuxToBrightness(smoothedLux);
+            float effectiveLux = smoothedLux >= 0f ? smoothedLux : 0f;
+            float target = mapLuxToBrightness(effectiveLux);
             if (Math.abs(target - currentBrightness) >= 0.015f) {
                 applyWindowBrightness(target);
             }
@@ -589,10 +669,14 @@ public class MainActivity extends Activity implements SensorEventListener {
 
         // P1: Host Active (Mac awake)
         if (hostOnline) {
+            boolean wasSleeping = !lastKeepScreenOn;
             lastPowerState = "P1_HOST_ACTIVE";
             hostOfflineSinceMs = 0L;
             darkSinceMs = 0L;
             setKeepScreenOnInternal(true);
+            if (wasSleeping && autoBrightnessEnabled) {
+                applyWindowBrightness(mapLuxToBrightness(smoothedLux >= 0f ? smoothedLux : 0f));
+            }
             return;
         }
         if (hostOfflineSinceMs == 0L) {
@@ -601,8 +685,12 @@ public class MainActivity extends Activity implements SensorEventListener {
 
         // P2: Proximity Hand-Wave Peek
         if (now < peekUntilMs) {
+            boolean wasSleeping = !lastKeepScreenOn;
             lastPowerState = "P2_PROX_PEEK";
             setKeepScreenOnInternal(true);
+            if (wasSleeping && autoBrightnessEnabled) {
+                applyWindowBrightness(mapLuxToBrightness(smoothedLux >= 0f ? smoothedLux : 0f));
+            }
             return;
         }
 
@@ -627,8 +715,8 @@ public class MainActivity extends Activity implements SensorEventListener {
             return;
         }
 
-        // P3b: Dark-Room Auto-Sleep inside Active Hours when Host OFF
-        if (rawLux >= 0f && rawLux < policyDarkSleepLux) {
+        // P3b: Optional Dark-Room Auto-Sleep (opt-in only, and NEVER during daytime)
+        if (policyDarkSleepEnabled && isWithinNightWindow() && rawLux >= 0f && rawLux < policyDarkSleepLux) {
             if (darkSinceMs == 0L) {
                 darkSinceMs = now;
             }
@@ -643,8 +731,12 @@ public class MainActivity extends Activity implements SensorEventListener {
         }
 
         // P5: Daytime Standalone Clock
+        boolean wasSleeping = !lastKeepScreenOn;
         lastPowerState = "P5_STANDALONE_ON";
         setKeepScreenOnInternal(true);
+        if (wasSleeping && autoBrightnessEnabled) {
+            applyWindowBrightness(mapLuxToBrightness(smoothedLux >= 0f ? smoothedLux : 0f));
+        }
     }
 
     @SuppressWarnings("deprecation")

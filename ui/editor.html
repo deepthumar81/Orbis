@@ -254,6 +254,7 @@
       <div class="thresh-row">
         <button id="btn-standalone" class="btn" type="button">STANDALONE ON MAC OFF: ON</button>
         <button id="btn-prox" class="btn" type="button">PROXIMITY WAVE WAKE: ON</button>
+        <button id="btn-dark-sleep" class="btn" type="button">DARK-ROOM SLEEP: OFF</button>
       </div>
     </div>
     <div class="theme-group">
@@ -268,8 +269,14 @@
         <label class="theme-label" style="margin: 0;">BATTERY FLOOR %:
           <input id="power-guard-pct" type="number" min="15" max="80" step="1" value="35" style="width: 74px;" />
         </label>
+        <label class="theme-label" style="margin: 0;">DAY MIN BRT:
+          <input id="day-min-brt" type="number" min="0.10" max="0.42" step="0.02" value="0.24" style="width: 78px;" />
+        </label>
+        <label class="theme-label" style="margin: 0;">NIGHT MIN BRT:
+          <input id="night-min-brt" type="number" min="0.05" max="0.30" step="0.01" value="0.12" style="width: 78px;" />
+        </label>
         <label class="theme-label" style="margin: 0;">DARK LUX:
-          <input id="dark-sleep-lux" type="number" min="0.5" max="20" step="0.5" value="2.0" style="width: 74px;" />
+          <input id="dark-sleep-lux" type="number" min="0.5" max="20" step="0.5" value="0.5" style="width: 74px;" />
         </label>
         <label class="theme-label" style="margin: 0;">DARK MIN:
           <input id="dark-sleep-min" type="number" min="1" max="120" step="1" value="10" style="width: 74px;" />
@@ -346,8 +353,11 @@
         active_start: "08:00",
         active_end: "24:00",
         power_guard_pct: 35,
+        dark_sleep_enabled: false,
         dark_sleep_lux: 0.5,
         dark_sleep_min: 10,
+        day_min_brightness: 0.24,
+        night_min_brightness: 0.12,
         proximity_wake: true
       };
       const statusEl = document.getElementById("status");
@@ -413,9 +423,17 @@
           pxBtn.textContent = "PROXIMITY WAVE WAKE: " + (pxOn ? "ON" : "OFF");
           pxBtn.classList.toggle("selected", pxOn);
         }
+        const dsBtn = document.getElementById("btn-dark-sleep");
+        if (dsBtn) {
+          const dsOn = theme.dark_sleep_enabled === true;
+          dsBtn.textContent = "DARK-ROOM SLEEP: " + (dsOn ? "ON" : "OFF");
+          dsBtn.classList.toggle("selected", dsOn);
+        }
         document.getElementById("active-start").value = String(theme.active_start || "08:00");
         document.getElementById("active-end").value = String(theme.active_end || "24:00");
         document.getElementById("power-guard-pct").value = String(theme.power_guard_pct != null ? theme.power_guard_pct : 35);
+        document.getElementById("day-min-brt").value = String(theme.day_min_brightness != null ? theme.day_min_brightness : 0.24);
+        document.getElementById("night-min-brt").value = String(theme.night_min_brightness != null ? theme.night_min_brightness : 0.12);
         document.getElementById("dark-sleep-lux").value = String(theme.dark_sleep_lux != null ? theme.dark_sleep_lux : 0.5);
         document.getElementById("dark-sleep-min").value = String(theme.dark_sleep_min != null ? theme.dark_sleep_min : 10);
       }
@@ -610,11 +628,16 @@
       document.getElementById("btn-prox").addEventListener("click", () => {
         updateTheme({ proximity_wake: theme.proximity_wake === false });
       });
+      document.getElementById("btn-dark-sleep").addEventListener("click", () => {
+        updateTheme({ dark_sleep_enabled: theme.dark_sleep_enabled !== true });
+      });
       document.getElementById("btn-apply-policy").addEventListener("click", () => {
         updateTheme({
           active_start: document.getElementById("active-start").value.trim(),
           active_end: document.getElementById("active-end").value.trim(),
           power_guard_pct: parseInt(document.getElementById("power-guard-pct").value, 10),
+          day_min_brightness: parseFloat(document.getElementById("day-min-brt").value),
+          night_min_brightness: parseFloat(document.getElementById("night-min-brt").value),
           dark_sleep_lux: parseFloat(document.getElementById("dark-sleep-lux").value),
           dark_sleep_min: parseInt(document.getElementById("dark-sleep-min").value, 10)
         });

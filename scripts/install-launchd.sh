@@ -2,11 +2,14 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_PATH="${ORBIS_APP_PATH:-$HOME/Applications/Orbis.app}"
+APP_BIN="$APP_PATH/Contents/MacOS/Orbis"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/com.orbis.bridge.plist"
-PYTHON_BIN="$(command -v python3)"
 ADB_DIR="$(dirname "$(command -v adb || echo /opt/homebrew/bin/adb)")"
 USER_UID="$(id -u)"
+
+"$ROOT_DIR/scripts/build-mac-app.sh"
 
 mkdir -p "$PLIST_DIR"
 
@@ -24,8 +27,12 @@ cat > "$PLIST_PATH" <<EOF
   <string>com.orbis.bridge</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${PYTHON_BIN}</string>
+    <string>${APP_BIN}</string>
     <string>${ROOT_DIR}/mac-agent/orbis_bridge.py</string>
+  </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>dev.orbis.bridge</string>
   </array>
   <key>WorkingDirectory</key>
   <string>${ROOT_DIR}</string>

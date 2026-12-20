@@ -158,3 +158,21 @@ Running `acc -t` hung indefinitely inside `release-lock.sh` at `flock 0`.
 ### 3. Multi-Device USB ADB & Honor 7X Touch Deck (`?mode=deck`)
 - Upgraded `orbis_bridge.py`, `scripts/start.sh`, and `scripts/stop.sh` to enumerate all authorized `adb devices` serials and maintain `adb -s <serial> reverse tcp:8765` per device (`hud_serial` for Moto G31 HUD + Iriun auto-switch; `deck_serial` for Honor 7X `?mode=deck` launch).
 - Upgraded `Orbis.apk` to `v0.2.1` (`versionCode="3"`) with `--es mode deck` intent routing (`onCreate` + `onNewIntent`), and expanded `ui/` `?mode=deck` with large-tile Monitor DDC/CI controls (`USB-C`, `HDMI 1`, `HDMI 2`, `DP`, `BRT −/+`, `MON MUTE`, `STANDBY`, `PRESET`) and an unrooted battery plug/unplug reminder. Verified both HUD (`assets/orbis-studio-telemetry-live.png`) and Deck (`assets/orbis-deck-live.png`) via live device screenshots.
+
+---
+
+## Phase 5 — Native macOS `Orbis.app` Bundle, Brightness Calibration & Standalone Clock Fixes (v0.8.0)
+
+### 1. Native macOS App Bundle (`~/Applications/Orbis.app`)
+- **Root cause:** Launching bare `python3 .../orbis_bridge.py` via `launchd` caused macOS Sequoia TCC prompts (`Local Network`, `Removable Volume`) and Login Items to display generic `Python` / `python3.14` instead of **Orbis**.
+- **Fix:** Added a minimal C launcher (`mac-agent/launcher/orbis_launcher.c`) embedding `libpython` in-process via `Py_BytesMain` and packaged it into an ad-hoc signed `LSUIElement` bundle (`CFBundleIdentifier=dev.orbis.bridge`, `Orbis.icns`, `NSLocalNetworkUsageDescription`) via `scripts/build-mac-app.sh`. Updated `scripts/install-launchd.sh` to launch `Orbis.app/Contents/MacOS/Orbis` with `AssociatedBundleIdentifiers = ["dev.orbis.bridge"]`, and updated `scripts/uninstall.sh` to remove `Orbis.app`.
+
+### 2. Time-Aware Brightness Calibration & Chessboard Compensation
+- **Root cause:** In its monitor-mounted position, the Moto G31 `MN78911DKDN Light` sensor reads `0.00 lux` continuously even in daylight. The old `0.08` floor combined with 50% Chessboard OLED dimming cut effective brightness to `~0.04` (~15 nits).
+- **Fix:** Added configurable `day_min_brightness` (`0.24` default) and `night_min_brightness` (`0.12` default) in `orbis_bridge.py`, `/editor`, and `MainActivity.java` (`Orbis.apk` v0.4.2, `versionCode="8"`), plus automatic Chessboard compensation (`+0.06` daytime / `+0.03` nighttime, capped at `0.42`). Verified live `mScreenBrightness=0.30` during daytime with Chessboard ON.
+
+### 3. Reliable Standalone Fallback & Daytime/Night Clock Fixes
+- **Root cause (Stuck on Mac Telemetry):** `ui/app.js` `onDisconnected()` reset `wsDisconnectedAt = Date.now()` on every 3-second reconnect failure, preventing `OFFLINE_FALLBACK_MS` (`10s`) from ever elapsing when the Mac shut down and the monitor switched to Linux.
+- **Root cause (Screen Turning Off After 10m):** `MainActivity.java` P3b dark-room auto-sleep triggered whenever `rawLux < 0.5` for 10 min—even in broad daylight or during the evening clock (`20:00–24:00`) because the mounted sensor reported `0.00 lux`. Once asleep, `onPause()` unregistered the light sensor, keeping the screen off.
+- **Fix:** Preserved `wsDisconnectedAt` across failed reconnect retries (and auto-returned to Page 0 on fallback), added `dark_sleep_enabled` (default `false`, strictly gated to `isWithinNightWindow()` when opted in), treated uninitialized `-1` lux as dark inside the night window for Red Night Mode, and restored mapped brightness whenever waking from sleep.
+- **Live verification (Moto G31):** Confirmed `duo_telemetry` (`0.30` brightness) → simulated Mac off (`launchctl bootout` + `adb reverse --remove`) → automatic switch to `duo_perimeter` + Monday-first Calendar after >10s with `mScreenState=ON` & `KEEP_SCREEN_ON` → automatic recovery back to live `duo_telemetry` when `Orbis.app` restarted.

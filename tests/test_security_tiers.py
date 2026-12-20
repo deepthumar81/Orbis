@@ -591,6 +591,37 @@ class TestTwoTierSecurity(unittest.IsolatedAsyncioTestCase):
                 await srv_wired.wait_closed()
                 await srv_lan.wait_closed()
 
+    def test_theme_brightness_and_dark_sleep_validation(self) -> None:
+        ok, res = ob.validate_theme_config(
+            {
+                "dark_sleep_enabled": True,
+                "day_min_brightness": 0.99,
+                "night_min_brightness": 0.01,
+            }
+        )
+        self.assertTrue(ok)
+        self.assertTrue(res["dark_sleep_enabled"])
+        self.assertEqual(res["day_min_brightness"], 0.42)
+        self.assertEqual(res["night_min_brightness"], 0.05)
+
+        ok_clamp, res_clamp = ob.validate_theme_config(
+            {"day_min_brightness": 0.14, "night_min_brightness": 0.25}
+        )
+        self.assertTrue(ok_clamp)
+        self.assertFalse(res_clamp["dark_sleep_enabled"])
+        self.assertEqual(res_clamp["day_min_brightness"], 0.14)
+        self.assertEqual(res_clamp["night_min_brightness"], 0.14)
+
+        for bad_payload in (
+            {"dark_sleep_enabled": "false"},
+            {"day_min_brightness": True},
+            {"night_min_brightness": False},
+            {"day_min_brightness": "bright"},
+            {"night_min_brightness": float("nan")},
+        ):
+            ok_bad, _ = ob.validate_theme_config(bad_payload)
+            self.assertFalse(ok_bad, f"Expected validation error for {bad_payload!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

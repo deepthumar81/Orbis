@@ -64,8 +64,11 @@
     active_start: "08:00",
     active_end: "24:00",
     power_guard_pct: 35,
+    dark_sleep_enabled: false,
     dark_sleep_lux: 0.5,
     dark_sleep_min: 10,
+    day_min_brightness: 0.24,
+    night_min_brightness: 0.12,
     proximity_wake: true
   };
   let nightActive = false;
@@ -352,8 +355,14 @@
           active_start: currentTheme.active_start || "08:00",
           active_end: currentTheme.active_end || "24:00",
           power_guard_pct: currentTheme.power_guard_pct != null ? Number(currentTheme.power_guard_pct) : 35,
-          dark_sleep_lux: currentTheme.dark_sleep_lux != null ? Number(currentTheme.dark_sleep_lux) : 2.0,
+          dark_sleep_enabled: currentTheme.dark_sleep_enabled === true,
+          dark_sleep_lux: currentTheme.dark_sleep_lux != null ? Number(currentTheme.dark_sleep_lux) : 0.5,
           dark_sleep_min: currentTheme.dark_sleep_min != null ? Number(currentTheme.dark_sleep_min) : 10,
+          day_min_brightness: currentTheme.day_min_brightness != null ? Number(currentTheme.day_min_brightness) : 0.24,
+          night_min_brightness: currentTheme.night_min_brightness != null ? Number(currentTheme.night_min_brightness) : 0.12,
+          night_start: currentTheme.night_start || "20:00",
+          night_end: currentTheme.night_end || "07:00",
+          burnin_mesh: currentTheme.burnin_mesh || "chessboard",
           proximity_wake: currentTheme.proximity_wake !== false
         }));
       } catch (_) {}
@@ -412,31 +421,35 @@
       nextNight = false;
       darkSinceMs = 0;
       brightSinceMs = 0;
-    } else if (rawLux != null && rawLux >= 0) {
-      if (!nightActive) {
-        brightSinceMs = 0;
-        if (rawLux <= thresh) {
-          if (!darkSinceMs) darkSinceMs = now;
-          if (now - darkSinceMs >= NIGHT_ENTER_MS) {
-            nextNight = true;
+    } else {
+      // Treat uninitialized sensor (-1) as dark inside night window so Red Night Mode engages reliably
+      const effLux = (rawLux != null && rawLux < 0) ? 0 : rawLux;
+      if (effLux != null && effLux >= 0) {
+        if (!nightActive) {
+          brightSinceMs = 0;
+          if (effLux <= thresh) {
+            if (!darkSinceMs) darkSinceMs = now;
+            if (now - darkSinceMs >= NIGHT_ENTER_MS) {
+              nextNight = true;
+              darkSinceMs = 0;
+            }
+          } else {
             darkSinceMs = 0;
           }
         } else {
           darkSinceMs = 0;
-        }
-      } else {
-        darkSinceMs = 0;
-        if (rawLux >= 15) {
-          nextNight = false;
-          brightSinceMs = 0;
-        } else if (rawLux >= thresh + 1.5) {
-          if (!brightSinceMs) brightSinceMs = now;
-          if (now - brightSinceMs >= NIGHT_EXIT_MS) {
+          if (effLux >= 15) {
             nextNight = false;
             brightSinceMs = 0;
+          } else if (effLux >= thresh + 1.5) {
+            if (!brightSinceMs) brightSinceMs = now;
+            if (now - brightSinceMs >= NIGHT_EXIT_MS) {
+              nextNight = false;
+              brightSinceMs = 0;
+            }
+          } else {
+            brightSinceMs = 0;
           }
-        } else {
-          brightSinceMs = 0;
         }
       }
     }
@@ -450,13 +463,21 @@
   function checkOfflineTelemetryFallback() {
     if (isDeckMode) return;
     const tag = document.getElementById("hud-standalone-tag");
-    const wantFallback = !wsConnected && (Date.now() - wsDisconnectedAt >= OFFLINE_FALLBACK_MS);
+    const wantFallback =
+      currentTheme.standalone_mode !== false &&
+      !wsConnected &&
+      wsDisconnectedAt > 0 &&
+      (Date.now() - wsDisconnectedAt >= OFFLINE_FALLBACK_MS);
     if (tag) {
       tag.classList.toggle("hidden", wsConnected);
     }
     if (wantFallback !== offlineFallbackActive) {
+      const enteringFallback = wantFallback && !offlineFallbackActive;
       offlineFallbackActive = wantFallback;
       applyThemeVisuals();
+      if (enteringFallback && currentPageIdx !== 0) {
+        goToPage(0);
+      }
     }
   }
 
@@ -1025,6 +1046,7 @@
 
   function onConnected() {
     wsConnected = true;
+    wsDisconnectedAt = 0;
     macAwakeFlag = true;
     if (offlineSleepTimer) {
       clearTimeout(offlineSleepTimer);
@@ -1045,11 +1067,16 @@
   }
 
   function onDisconnected() {
+    const wasConnected = wsConnected;
     wsConnected = false;
-    wsDisconnectedAt = Date.now();
+    // Never reset wsDisconnectedAt on repeated 3s failed reconnect retries
+    if (wasConnected || !wsDisconnectedAt) {
+      wsDisconnectedAt = Date.now();
+    }
     notifyNativeHostOnline();
     setWsStatus("MAC OFFLINE", false);
     refreshHudFaultAlert();
+    checkOfflineTelemetryFallback();
     if (isDeckMode && !offlineSleepTimer) {
       offlineSleepTimer = setTimeout(() => {
         if (window.OrbisNative && typeof window.OrbisNative.setKeepScreenOn === "function") {
